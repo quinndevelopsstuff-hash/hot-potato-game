@@ -32,6 +32,14 @@ Extra rules on top of the basic game
   the right answer is.
 * Awards: the server keeps stats during a game and hands out awards at the
   end (see `compute_awards`).
+
+Game modes
+----------
+A room plays either Hot Potato (everything in this file) or Cyber Hack
+(cyberhack.py). The host picks the mode in the lobby or on the game-over
+screen. Rooms, the lobby, joining and reconnecting are shared by both
+modes; this file just hands Cyber Hack's taps and ticks over to the
+room's `CyberGame` (see "Cyber Hack glue" below).
 """
 
 import math
@@ -45,6 +53,7 @@ import time
 from flask import Flask, request, send_from_directory
 from flask_socketio import SocketIO, emit
 
+import cyberhack
 import puzzles
 
 # ---------------------------------------------------------------------------
@@ -73,6 +82,8 @@ LOADABLE = ["freeze", "hothands"]   # the ones you tap before throwing (Reflect 
 
 HAUNT_COOLDOWN = 8.0                # seconds between one ghost's haunts (shared by all 3)
 HAUNTS = ["shake", "shuffle", "fakeboom"]
+
+MODES = ["hotpotato", "cyberhack"]   # 💣 Hot Potato / 💻 Cyber Hack
 
 # Room codes: uppercase letters without the confusing ones (O looks like 0,
 # I looks like 1 or L). We never use digits.
@@ -132,7 +143,11 @@ class Room:
         self.code = code
         self.host = host_token
         self.players = {}           # token -> Player, in join order (dicts keep order)
-        self.phase = "lobby"        # lobby | playing | exploding | gameover
+        self.mode = "hotpotato"     # hotpotato | cyberhack (host picks in the lobby)
+        self.cyber = None           # the CyberGame while playing Cyber Hack
+        # Hot Potato phases: lobby | playing | exploding | gameover
+        # Cyber Hack phases: lobby | hacking | results
+        self.phase = "lobby"
         self.round = 0
         self.holder = None          # token of whoever has the bomb
         self.prev_thrower = None    # token of whoever threw it to the holder (None at round start)
@@ -228,6 +243,7 @@ def state_for(room, player):
     me_holding = room.phase == "playing" and room.holder == player.token
     data = {
         "code": room.code,
+        "mode": room.mode,
         "phase": room.phase,
         "round": room.round,
         "you": player.token,
@@ -251,6 +267,11 @@ def state_for(room, player):
         "solves_left": 0,
         "awards": room.awards if room.phase == "gameover" else None,
     }
+    # Cyber Hack data while a Cyber Hack game or its results are on screen
+    # (even if the host already picked 💣 for the next game).
+    if room.cyber and room.phase in ("hacking", "results"):
+        connected = {p.token: p.connected for p in room.players.values()}
+        data["cyber"] = room.cyber.state_for(player.token, connected)
     if me_holding:
         data["puzzle_state"] = room.puzzle_state
         data["loaded"] = list(room.loaded)
@@ -538,6 +559,11 @@ def tick_room(room, now):
             broadcast_state(room)
     elif room.phase == "exploding" and now >= room.explode_until:
         after_explosion(room)
+    elif room.phase == "hacking" and room.cyber:
+        if room.cyber.tick(now):
+            if room.cyber.over:
+                room.phase = "results"
+            broadcast_state(room)
 
 
 _ticker_started = False
@@ -650,12 +676,16 @@ def on_start_game(_data=None):
         room, player = current_player()
         if not player or room.host != player.token:
             return error("Only the host can start.")
-        if room.phase not in ("lobby", "gameover"):
+        if room.phase not in ("lobby", "gameover", "results"):
             return
         if len(room.players) < MIN_PLAYERS:
             return error("Need at least 2 players.")
         room.touch()
-        start_game(room)
+        if room.mode == "cyberhack":
+            start_cyber(room)
+        else:
+            room.cyber = None
+            start_game(room)
 
 
 # "Play again" is the same as start for the host.
@@ -788,6 +818,65 @@ def on_haunt(data):
         emit_to_player(holder, "haunted", {"kind": kind, "ghost": player.token, "name": player.name})
         # Whole seconds, so the phone can draw its cooldown ring.
         emit("haunt_ok", {"kind": kind, "cooldown": math.ceil(HAUNT_COOLDOWN)})
+
+
+@socketio.on("set_mode")
+def on_set_mode(data):
+    """Host picks 💣 Hot Potato or 💻 Cyber Hack (lobby or game-over screen)."""
+    data = data or {}
+    with lock:
+        room, player = current_player()
+        if not player or room.host != player.token:
+            return error("Only the host can pick the mode.")
+        if room.phase not in ("lobby", "gameover", "results") or data.get("mode") not in MODES:
+            return
+        room.touch()
+        room.mode = data["mode"]
+        broadcast_state(room)
+
+
+# ---------------------------------------------------------------------------
+# Cyber Hack glue: the game itself lives in cyberhack.py
+# ---------------------------------------------------------------------------
+def start_cyber(room):
+    def notify(event, tokens, payload):
+        # tokens=None means "everyone in the room"
+        if tokens is None:
+            emit_to_room(room, event, payload)
+        else:
+            for token in tokens:
+                emit_to_player(room.players.get(token), event, payload)
+
+    room.phase = "hacking"
+    room.holder = room.winner = None
+    room.cyber = cyberhack.CyberGame([(p.token, p.name) for p in room.players.values()], notify)
+    broadcast_state(room)
+
+
+@socketio.on("cy_answer")
+def on_cy_answer(data):
+    data = data or {}
+    with lock:
+        room, player = current_player()
+        if not player or room.phase != "hacking" or not room.cyber:
+            return
+        room.touch()
+        room.cyber.answer(player.token, data.get("puzzle_id"), data.get("choice"))
+        broadcast_state(room)
+
+
+@socketio.on("cy_hack")
+def on_cy_hack(data):
+    data = data or {}
+    with lock:
+        room, player = current_player()
+        if not player or room.phase != "hacking" or not room.cyber:
+            return
+        room.touch()
+        problem = room.cyber.start_hack(player.token, data.get("target"))
+        if problem:
+            return error(problem)
+        broadcast_state(room)
 
 
 @socketio.on("disconnect")

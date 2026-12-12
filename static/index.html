@@ -30,6 +30,8 @@
     <div id="lobby-code" class="room-code">----</div>
     <div class="small-label">Players</div>
     <ul id="lobby-players" class="player-list"></ul>
+    <div class="small-label">Game mode</div>
+    <div class="mode-picker" id="lobby-modes"></div>
     <button id="start-btn" class="big primary hidden">Start game</button>
     <p id="lobby-wait" class="hint hidden">Waiting for the host to start…</p>
     <button id="leave-btn" class="link">Leave room</button>
@@ -79,6 +81,7 @@
       <div class="trophy">🏆</div>
       <div id="over-text" class="watch-text"></div>
       <div id="awards"></div>
+      <div class="mode-picker hidden" id="over-modes"></div>
       <button id="again-btn" class="big primary hidden">Play again</button>
       <p id="over-wait" class="hint hidden">Waiting for the host…</p>
       <button id="leave2-btn" class="link">Leave room</button>
@@ -87,6 +90,59 @@
     <!-- your power-ups, pinned to the bottom -->
     <div id="powerbar" class="hidden"></div>
   </section>
+
+  <!-- ============ CYBER HACK ============ -->
+  <section id="cyber" class="screen hidden">
+    <div id="cy-timer" class="cy-timer">7:30</div>
+    <div id="cy-final" class="cy-final hidden">⏰ FINAL MINUTE · STEALS x2</div>
+
+    <!-- playing -->
+    <div id="cy-play">
+      <ul id="cy-players" class="cy-players"></ul>
+      <div class="cy-money-row">
+        <div id="cy-money" class="cy-money">$0</div>
+        <div id="cy-floats" class="cy-floats"></div>
+      </div>
+      <div id="cy-status" class="cy-status"></div>
+      <div id="cy-race" class="cy-race hidden">
+        <div class="cy-race-row"><span>ATTACK</span><div class="bar"><div id="cy-bar-attack"></div></div><span id="cy-n-attack"></span></div>
+        <div class="cy-race-row"><span>FIREWALL</span><div class="bar"><div id="cy-bar-defend"></div></div><span id="cy-n-defend"></span></div>
+      </div>
+      <div id="cy-card" class="card cy-card">
+        <div id="cy-instruction" class="instruction"></div>
+        <div id="cy-display"></div>
+        <div id="cy-options"></div>
+        <div id="cy-alarm" class="cy-alarm hidden">🚨 ALARM</div>
+      </div>
+      <div id="cy-why" class="cy-why hidden"></div>
+      <button id="cy-hack-btn" class="big cy-btn">💻 Hack a player</button>
+      <div id="cy-feed" class="cy-feed"></div>
+    </div>
+
+    <!-- results -->
+    <div id="cy-results" class="hidden">
+      <div class="cy-results-title">&gt; FINAL BALANCES_</div>
+      <ol id="cy-ranking" class="cy-ranking"></ol>
+      <div id="cy-awards"></div>
+      <div class="mode-picker hidden" id="cy-modes"></div>
+      <button id="cy-again-btn" class="big primary hidden">Play again</button>
+      <p id="cy-over-wait" class="hint hidden">Waiting for the host…</p>
+      <button id="cy-leave-btn" class="link">Leave room</button>
+    </div>
+  </section>
+
+  <!-- Cyber Hack: pick who to hack -->
+  <div id="cy-picker" class="overlay cy-overlay hidden">
+    <div class="cy-picker-title">&gt; SELECT TARGET_</div>
+    <div id="cy-targets" class="cy-targets"></div>
+    <button id="cy-picker-close" class="link">Cancel</button>
+  </div>
+
+  <!-- Cyber Hack: result of a hack (both players see it) -->
+  <div id="cy-result" class="overlay cy-overlay hidden">
+    <div id="cy-result-icon" class="boom-emoji"></div>
+    <div id="cy-result-text" class="boom-text"></div>
+  </div>
 
   <!-- short message at the top: haunted, fast, reflected, new power-up... -->
   <div id="banner" class="banner hidden"></div>
@@ -120,5 +176,6 @@
 
   <script src="/static/socket.io.min.js"></script>
   <script src="/static/game.js"></script>
+  <script src="/static/cyber.js"></script>
 </body>
 </html>

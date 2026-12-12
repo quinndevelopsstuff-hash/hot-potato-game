@@ -17,6 +17,12 @@ What it checks
      earned and used (Reflect, Freeze, Hot Hands) and the awards. Then we
      assert the fuse length never shows up in anything sent to a phone.
   5. Room codes avoid confusing letters, and idle rooms get deleted.
+  6. Cyber Hack: every hand-written list, 200 generations of each cyber
+     puzzle type (exactly one correct answer, re-checked independently),
+     the game rules as unit tests (locked players can't be targeted, one
+     hack at a time, the 20 s same-target cooldown, money never negative,
+     bounty, final-minute double...), and full 3-player games over Socket.IO
+     with a short test-only timer.
 """
 
 import json
@@ -346,7 +352,7 @@ def play_turn(bot, code):
         pid, choice, correct, send_at = bot.pending
         # Haunts (like Shuffle) must never change the correct answer.
         answer_now, pid_now = peek_answer(code)
-        if pid_now == pid:
+        if pid_now == pid and answer_now is not None:   # None = it just exploded
             check(answer_now == correct, "the correct answer changed while the puzzle was up")
         if now >= send_at:
             bot.pending = None
@@ -600,7 +606,439 @@ def test_full_game():
 
     for b in bots:
         b.client.disconnect()
-    return code
+    return code, url
+
+
+# ---------------------------------------------------------------------------
+# 6. Cyber Hack: content, generators, game rules, full games
+# ---------------------------------------------------------------------------
+import cyber_puzzles  # noqa: E402  (kept next to the tests that use it)
+import cyberhack      # noqa: E402
+
+
+def test_cyber_content():
+    print("[6] Cyber Hack: hand-written lists")
+    check(len(cyber_puzzles.SITES) >= 25, "need 25+ sites")
+    check(len(cyber_puzzles.SAFE_FILES) >= 25, "need 25+ safe files")
+    check(len(cyber_puzzles.WEAK_PASSWORDS) >= 25, "need 25+ weak passwords")
+    check(len(cyber_puzzles.LOOKALIKES) >= 25, "need 25+ lookalike pairs")
+    domains = [s["domain"] for s in cyber_puzzles.SITES]
+    check(len(set(domains)) == len(domains), "duplicate site")
+    for site in cyber_puzzles.SITES:
+        check(len(site["real"]) >= 2, f"{site['name']} needs 2+ real addresses")
+        for url in site["real"]:
+            host = url.split("/")[0]
+            check(host == site["domain"] or host.endswith("." + site["domain"]),
+                  f"'{url}' is listed as real but isn't on {site['domain']}")
+    names = [b for b, _ in cyber_puzzles.SAFE_FILES + cyber_puzzles.SCARY_SAFE_FILES]
+    check(len(set(names)) == len(names), "duplicate file name")
+    for _, ext in cyber_puzzles.SAFE_FILES + cyber_puzzles.SCARY_SAFE_FILES:
+        check(ext in cyber_puzzles.SAFE_EXTENSIONS, f"'{ext}' isn't a safe extension")
+    check(not cyber_puzzles.SAFE_EXTENSIONS & set(cyber_puzzles.DANGEROUS_EXTENSIONS), "an extension is both safe and dangerous")
+    weak = [w for w, _ in cyber_puzzles.WEAK_PASSWORDS]
+    check(len(set(weak)) == len(weak), "duplicate weak password")
+    for w, why in cyber_puzzles.WEAK_PASSWORDS:
+        check(len(w) <= 12 and why, f"weak password '{w}' should be short and have a reason")
+    pairs = [(a, b) for a, b, *_ in cyber_puzzles.LOOKALIKES]
+    check(len({tuple(sorted(p)) for p in pairs}) == len(pairs), "duplicate lookalike pair")
+    for a, b, _, _, font in cyber_puzzles.LOOKALIKES:
+        check(a != b and font in ("mono", "sans"), f"bad lookalike pair {a}/{b}")
+
+
+def cyber_correct(p):
+    """Independently work out which option ids are correct for a cyber puzzle."""
+    opts = p["options"]
+    t = p["type"]
+    if t == "link":
+        domain = p["meta"]["domain"]
+
+        def real(url):
+            host = url.split("/")[0]
+            return host == domain or host.endswith("." + domain)
+        want_real = "REALLY" in p["instruction"]
+        return [o["id"] for o in opts if real(o["label"]) == want_real]
+    if t == "file":
+        def dangerous(name):
+            return name.rsplit(".", 1)[1] in cyber_puzzles.DANGEROUS_EXTENSIONS
+        want_danger = "DANGEROUS" in p["instruction"]
+        return [o["id"] for o in opts if dangerous(o["label"]) == want_danger]
+    if t == "password":
+        weak = {w for w, _ in cyber_puzzles.WEAK_PASSWORDS}
+        for o in opts:
+            if o["label"] not in weak:
+                check(len(o["label"]) >= 16, f"strong password '{o['label']}' is too short")
+        want_weak = "WEAKEST" in p["instruction"]
+        return [o["id"] for o in opts if (o["label"] in weak) == want_weak]
+    if t == "chars":
+        labels = [o["label"] for o in opts]
+        counts = {l: labels.count(l) for l in labels}
+        check(sorted(counts.values()) == [1, 15], f"chars grid not 15+1: {counts}")
+        return [o["id"] for o in opts if counts[o["label"]] == 1]
+    return correct_options(p)          # color + arrow: same as Hot Potato
+
+
+def test_cyber_generators():
+    print(f"[6] Cyber Hack: {GENERATIONS} generations of each puzzle type")
+    rng = random.Random(4321)
+    for name, gen in cyber_puzzles.GENERATORS.items():
+        for _ in range(GENERATIONS):
+            p = gen(rng)
+            ids = [o["id"] for o in p["options"]]
+            check(len(ids) == (16 if name == "chars" else 4), f"{name}: {len(ids)} options")
+            check(len(set(ids)) == len(ids), f"{name}: duplicate option ids")
+            if name != "chars":
+                labels = [o["label"] for o in p["options"]]
+                check(len(set(labels)) == len(labels), f"{name}: duplicate labels {labels}")
+            right = cyber_correct(p)
+            check(right == [p["answer"]], f"{name}: expected exactly one correct ({p['answer']}), got {right} in {p}")
+            check(p["why"], f"{name}: no 'why' line")
+            check(set(p["explain"]) <= set(ids) - {p["answer"]}, f"{name}: explanation for a wrong id")
+            for oid in ids:
+                if oid != p["answer"]:
+                    check(cyber_puzzles.explain_wrong(p, oid), f"{name}: no explanation for {oid}")
+            pub = cyber_puzzles.public_view(p, "x")
+            for secret in ("answer", "key", "explain", "why", "meta"):
+                check(secret not in pub, f"{name}: public view leaks '{secret}'")
+    # No repeats for one player across a long game (150 puzzles ~ 7.5 minutes of fast answers).
+    used = set()
+    keys = [cyber_puzzles.make_puzzle(used, rng=rng)["key"] for _ in range(150)]
+    check(len(set(keys)) == len(keys), "a cyber puzzle repeated within one game")
+
+
+class CyberRig:
+    """A CyberGame with no sockets: notify just records events."""
+
+    def __init__(self, names="abc", seed=7):
+        self.events = []
+        self.now = 1000.0
+        self.game = cyberhack.CyberGame([(n, n.upper()) for n in names],
+                                        lambda ev, toks, data: self.events.append((ev, toks, data)),
+                                        now=self.now, rng=random.Random(seed))
+
+    def p(self, token):
+        return self.game.players[token]
+
+    def solve(self, token, right=True):
+        pl = self.p(token)
+        if pl.puzzle is None:                      # wait out a lockout
+            self.now = max(self.now, pl.lock_until)
+            self.game.tick(self.now)
+        choice = pl.puzzle["answer"] if right else next(o["id"] for o in pl.puzzle["options"]
+                                                        if o["id"] != pl.puzzle["answer"])
+        self.game.answer(token, pl.puzzle_id, choice, now=self.now)
+
+    def unlock(self, token, money):
+        self.p(token).unlocked = True
+        self.p(token).money = money
+
+
+def test_cyber_rules():
+    print("[6] Cyber Hack: game rules")
+    C = cyberhack
+    check(C.GAME_SECONDS == 450 and C.ATTACK_SOLVES == 3 and C.DEFEND_SOLVES == 2 and C.STEAL_PERCENT == 25,
+          "Cyber Hack constants changed")
+
+    # Bank ladder: 10, 15, 20, 25, 25...; a wrong answer resets the streak.
+    rig = CyberRig()
+    gains = []
+    for _ in range(5):
+        before = rig.p("a").money
+        rig.solve("a")
+        gains.append(rig.p("a").money - before)
+    check(gains == [10, 15, 20, 25, 25], f"bank ladder wrong: {gains}")
+    rig.solve("a", right=False)
+    check(rig.p("a").puzzle is None and rig.p("a").streak == 0, "wrong answer should lock out and reset streak")
+    rig.game.answer("a", rig.p("a").puzzle_id, "opt0", now=rig.now)   # locked: ignored
+    before = rig.p("a").money
+    rig.solve("a")
+    check(rig.p("a").money - before == 10, "streak should restart at $10 after a wrong answer")
+    check(any(ev == "cy_wrong" and d["why"] for ev, _, d in rig.events), "wrong answer should send a 'why'")
+
+    # Unlock at $250 earned, and it stays unlocked after losing money.
+    rig = CyberRig()
+    while not rig.p("a").unlocked:
+        rig.solve("a")
+    check(rig.p("a").earned >= 250 and rig.p("a").earned - 25 < 250, "should unlock right when reaching $250")
+    check(any(ev == "cy_unlocked" for ev, _, _ in rig.events), "no unlock event")
+    rig.p("a").money = 0
+    check(rig.p("a").unlocked, "unlock must be permanent")
+
+    # Locked players can't be targeted (or hack).
+    rig = CyberRig()
+    rig.unlock("a", 100)
+    rig.p("b").money = 500                       # rich but still locked
+    check(rig.game.start_hack("a", "b", now=rig.now) is not None, "a locked player was targeted")
+    check(rig.game.start_hack("b", "a", now=rig.now) is not None, "a locked player started a hack")
+    rig.unlock("c", 0)
+    check(rig.game.start_hack("a", "c", now=rig.now) is not None, "a $0 player was targeted")
+    check(rig.game.start_hack("a", "a", now=rig.now) is not None, "a player hacked themself")
+
+    # One hack at a time per player (either side).
+    rig = CyberRig("abcd")
+    for t in "abcd":
+        rig.unlock(t, 100)
+    check(rig.game.start_hack("a", "b", now=rig.now) is None, "valid hack refused")
+    check(rig.p("a").kind == "attack" and rig.p("b").kind == "defend", "hack should switch puzzle kinds")
+    check(any(ev == "cy_intrusion" and toks == ["b"] for ev, toks, _ in rig.events), "target got no intrusion alert")
+    check(rig.game.start_hack("c", "b", now=rig.now) is not None, "busy target was hacked twice")
+    check(rig.game.start_hack("a", "c", now=rig.now) is not None, "attacker started a second hack")
+    check(rig.game.start_hack("b", "c", now=rig.now) is not None, "target started a hack while under attack")
+    check(rig.game.start_hack("c", "a", now=rig.now) is not None, "attacker was hacked while busy")
+    check(rig.game.start_hack("c", "d", now=rig.now) is None, "two separate hacks should be fine")
+
+    # No bank money during a hack; wrong attack answers don't reset progress.
+    money_b = rig.p("b").money
+    rig.solve("a")
+    rig.solve("a", right=False)
+    check(rig.p("a").hack.attack_progress == 1, "a wrong attack answer reset progress")
+    rig.solve("b")
+    check(rig.p("b").money == money_b, "target earned bank money during a hack")
+
+    # Attacker wins: steal 25% (floor), same-target cooldown 20 s.
+    rig = CyberRig()
+    rig.unlock("a", 0)
+    rig.unlock("b", 200)
+    rig.unlock("c", 300)                         # c is richest -> c has the bounty, not b
+    rig.game.start_hack("a", "b", now=rig.now)
+    for _ in range(3):
+        rig.solve("a")
+    check(rig.p("a").money == 50 and rig.p("b").money == 150, f"steal should be 25%: {rig.p('a').money}/{rig.p('b').money}")
+    check(rig.p("a").hack is None and rig.p("a").kind == "bank", "hack should end and go back to the bank")
+    rig.now += 5
+    check(rig.game.start_hack("a", "b", now=rig.now) is not None, "same target allowed within 20 s")
+    check(rig.game.start_hack("a", "c", now=rig.now) is None, "different target should be allowed")
+    for _ in range(2):
+        rig.solve("c")                           # c blocks it
+    check(rig.p("a").traced == 1, "attacker should have been traced by c")
+    rig.now += 16                                # 21 s after the first hack; the 10 s trace lockout is over too
+    check(rig.game.start_hack("a", "b", now=rig.now) is None, "same target refused after 20 s")
+
+    # Defender wins: attacker TRACED, pays $50 to the defender, 10 s hack lockout.
+    rig = CyberRig()
+    rig.unlock("a", 80)
+    rig.unlock("b", 100)
+    rig.game.start_hack("a", "b", now=rig.now)
+    rig.solve("b")
+    rig.solve("b")
+    check(rig.p("a").money == 30 and rig.p("b").money == 150, "trace should move $50 attacker -> defender")
+    rig.unlock("c", 100)
+    check(rig.game.start_hack("a", "c", now=rig.now + 5) is not None, "traced attacker hacked within 10 s")
+    check(rig.game.start_hack("a", "c", now=rig.now + 11) is None, "trace lockout should end after 10 s")
+
+    # Money never goes negative: traced with only $20 -> $0, defender gets just $20.
+    rig = CyberRig()
+    rig.unlock("a", 20)
+    rig.unlock("b", 100)
+    rig.game.start_hack("a", "b", now=rig.now)
+    rig.solve("b")
+    rig.solve("b")
+    check(rig.p("a").money == 0 and rig.p("b").money == 120, "trace took more money than the attacker had")
+    # Steal from someone with $1 takes exactly $1.
+    rig = CyberRig()
+    rig.unlock("a", 0)
+    rig.unlock("b", 1)
+    rig.p("c").money = 5                         # locked richest player: no bounty this time
+    rig.game.start_hack("a", "b", now=rig.now)
+    for _ in range(3):
+        rig.solve("a")
+    check(rig.p("b").money == 0 and rig.p("a").money == 1, "steal from $1 should take $1")
+
+    # Bounty: hacking the richest unlocked player pays +$50 from the bank.
+    rig = CyberRig()
+    rig.unlock("a", 0)
+    rig.unlock("b", 400)
+    rig.p("c").money = 100
+    check(rig.game.bounty_tokens() == {"b"}, "richest unlocked player should have the bounty")
+    rig.game.start_hack("a", "b", now=rig.now)
+    for _ in range(3):
+        rig.solve("a")
+    check(rig.p("a").money == 100 + 50 and rig.p("b").money == 300, "bounty bonus missing")
+    rig.p("c").money = 999                       # richest but locked -> nobody has it
+    check(rig.game.bounty_tokens() == set(), "a locked richest player shouldn't have a bounty")
+
+    # Final minute: double steal.
+    rig = CyberRig()
+    rig.unlock("a", 0)
+    rig.unlock("b", 200)
+    rig.unlock("c", 500)
+    rig.now = rig.game.end_at - 30
+    rig.game.tick(rig.now)
+    check(rig.game.final_minute and any(ev == "cy_final_minute" for ev, _, _ in rig.events), "no final minute")
+    rig.game.start_hack("a", "b", now=rig.now)
+    for _ in range(3):
+        rig.solve("a")
+    check(rig.p("a").money == 100 and rig.p("b").money == 100, "final-minute steal should be 50%")
+
+    # Time's up: everything freezes, results + awards.
+    rig.now = rig.game.end_at + 0.1
+    check(rig.game.tick(rig.now) and rig.game.over, "game should end at 0:00")
+    rig.game.answer("c", "whatever", "opt0", now=rig.now)
+    res = rig.game.results
+    check([r["token"] for r in res["ranking"]] == ["c", "a", "b"], f"bad ranking {res['ranking']}")
+    titles = [a["title"] for a in res["awards"]]
+    check("Richest" in titles and "Master Thief" in titles and "Most Wanted" in titles, f"missing awards {titles}")
+    check(rig.game.start_hack("a", "c", now=rig.now) is not None, "hack started after the game ended")
+
+    # Awards: ties list every name.
+    rig = CyberRig()
+    for t in "abc":
+        rig.p(t).money = 100
+    cards = {c["title"]: c for c in rig.game.compute_awards()}
+    check(cards["Richest"]["winners"] == ["A", "B", "C"], "tied richest should list all")
+    check("Got Traced" not in cards, "awards nobody earned should be skipped")
+
+    # Fuzz: thousands of random actions, money never negative.
+    rng = random.Random(5)
+    rig = CyberRig("abcd", seed=11)
+    for _ in range(4000):
+        token = rng.choice("abcd")
+        roll = rng.random()
+        if roll < 0.15:
+            rig.unlock(token, rig.p(token).money)
+            rig.game.start_hack(token, rng.choice("abcd"), now=rig.now)
+        elif rig.p(token).puzzle:
+            rig.solve(token, right=rng.random() < 0.8)
+        rig.now += rng.random() * 0.5
+        rig.game.tick(rig.now)
+        if rig.game.over:
+            break
+        for pl in rig.game.players.values():
+            check(pl.money >= 0, f"negative money: {pl.name} ${pl.money}")
+
+
+def peek_cyber(code, token):
+    with server.lock:
+        p = server.rooms[code].cyber.players[token]
+        return (p.puzzle["answer"] if p.puzzle else None), p.puzzle_id
+
+
+def cyber_turn(bot, code, rng):
+    s = bot.state
+    now = time.time()
+    if not s or s["phase"] != "hacking" or not s.get("cyber"):
+        return
+    c = s["cyber"]
+    me = c["me"]
+    for p in c["players"]:
+        check(p["money"] >= 0, "negative money sent to a phone")
+
+    # Start a hack now and then.
+    if me["unlocked"] and not me["hack"] and not me["traced"] and now >= bot.next_hack:
+        bot.next_hack = now + 0.4
+        targets = [p["token"] for p in c["players"] if p["token"] != bot.token and p["unlocked"]
+                   and not p["busy"] and p["money"] >= 1 and p["token"] not in me["cooldown"]]
+        if targets:
+            bot.attack_delay = rng.choice([0.03, 0.35])      # sometimes fast, sometimes slow
+            bot.emit("cy_hack", {"target": rng.choice(targets)})
+            return
+
+    if not me["puzzle"]:
+        return
+    if bot.pending:
+        pid, choice, send_at = bot.pending
+        if now >= send_at:
+            bot.pending = None
+            bot.emit("cy_answer", {"puzzle_id": pid, "choice": choice})
+        return
+    if me["puzzle"]["id"] == bot.acted_on:
+        return
+    answer, pid = peek_cyber(code, bot.token)
+    if pid != me["puzzle"]["id"]:
+        return
+    bot.acted_on = pid
+    wrong = [o["id"] for o in me["puzzle"]["options"] if o["id"] != answer]
+    choice = rng.choice(wrong) if rng.random() < 0.08 else answer
+    delay = {"bank": 0.0, "attack": bot.attack_delay, "defend": 0.12}[me["kind"]]
+    bot.pending = (pid, choice, now + delay)
+
+
+def cyber_coverage(bots):
+    results = [d for b in bots for d in b.got("cy_hack_result")]
+    return {
+        "unlocked": any(b.got("cy_unlocked") for b in bots),
+        "intrusion alert": any(b.got("cy_intrusion") for b in bots),
+        "successful hack": any(d["result"] == "stolen" for d in results),
+        "traced hack": any(d["result"] == "traced" for d in results),
+        "bounty bonus": any(d["bounty"] for d in results),
+        "final-minute double": any(d["result"] == "stolen" and d["doubled"] for d in results),
+        "wrong-answer why": any(d["why"] for b in bots for d in b.got("cy_wrong")),
+        "results + awards": any(d["phase"] == "results" and d["cyber"]["results"]
+                                and d["cyber"]["results"]["awards"] for b in bots for d in b.got("state")),
+    }
+
+
+def test_cyber_game(url):
+    print("[6] Cyber Hack: full 3-player games over Socket.IO")
+    cyberhack.GAME_SECONDS = 24          # test-only: short games
+    cyberhack.FINAL_MINUTE = 9
+    cyberhack.WRONG_LOCKOUT = 0.2
+    cyberhack.TRACE_LOCKOUT = 1.0
+    cyberhack.SAME_TARGET_COOLDOWN = 1.5
+    rng = random.Random(2024)
+
+    bots = [Bot(n, url) for n in ("quinn", "sam", "alex")]
+    host = bots[0]
+    for b in bots:
+        b.pending, b.acted_on, b.next_hack, b.attack_delay = None, None, 0.0, 0.03
+    host.emit("create_room", {"token": host.token, "name": "Quinn"})
+    check(host.wait_for(lambda: host.state is not None), "no state after create")
+    code = host.state["code"]
+    check(host.state["mode"] == "hotpotato", "new rooms should default to Hot Potato")
+    for b in bots[1:]:
+        b.emit("join_room", {"token": b.token, "name": b.name.title(), "code": code})
+    check(host.wait_for(lambda: len(host.state["players"]) == 3), "3 players should be in the lobby")
+
+    bots[1].emit("set_mode", {"mode": "cyberhack"})              # not the host
+    time.sleep(0.2)
+    check(host.state["mode"] == "hotpotato", "non-host changed the mode")
+    host.emit("set_mode", {"mode": "cyberhack"})
+    check(all(b.wait_for(lambda b=b: b.state["mode"] == "cyberhack") for b in bots), "mode change didn't reach everyone")
+
+    games = 0
+    for games in range(1, 6):
+        host.emit("start_game")
+        check(host.wait_for(lambda: host.state["phase"] == "hacking"), "cyber game didn't start")
+        check(host.state["cyber"]["ms_left"] <= cyberhack.GAME_SECONDS * 1000, "timer too long")
+        for b in bots:
+            b.pending, b.acted_on = None, None
+        deadline = time.time() + cyberhack.GAME_SECONDS + 15
+        while time.time() < deadline and host.state["phase"] != "results":
+            for b in bots:
+                cyber_turn(b, code, rng)
+            time.sleep(0.01)
+        for b in bots:
+            check(b.wait_for(lambda b=b: b.state["phase"] == "results"), f"{b.name} never saw results")
+        res = host.state["cyber"]["results"]
+        ranking = [r["money"] for r in res["ranking"]]
+        check(ranking == sorted(ranking, reverse=True), "ranking not sorted by money")
+        titles = [a["title"] for a in res["awards"]]
+        check("Richest" in titles and "Bank Grinder" in titles, f"missing awards: {titles}")
+        print(f"    game {games}: {', '.join(f'{r['name']} ${r['money']}' for r in res['ranking'])}; awards: {', '.join(titles)}")
+        if all(cyber_coverage(bots).values()):
+            break
+
+    for feature, seen in cyber_coverage(bots).items():
+        check(seen, f"Cyber Hack never saw: {feature}")
+    print(f"    played {games} Cyber Hack game(s)")
+
+    # No answers or explanations ever reach a phone.
+    for b in bots:
+        for e, d in b.received:
+            if e == "state" and d.get("cyber") and d["cyber"]["me"] and d["cyber"]["me"]["puzzle"]:
+                for secret in ("answer", "explain", "why", "meta", "key"):
+                    check(secret not in d["cyber"]["me"]["puzzle"], f"cyber puzzle leaked '{secret}'")
+
+    # The host can switch back, and Hot Potato still starts normally afterwards.
+    host.emit("set_mode", {"mode": "hotpotato"})
+    check(host.wait_for(lambda: host.state["mode"] == "hotpotato"), "couldn't switch back to Hot Potato")
+    check(host.state["phase"] == "results" and host.state.get("cyber") and host.state["cyber"]["results"],
+          "switching mode on the results screen lost the results")
+    host.emit("play_again")
+    check(host.wait_for(lambda: host.state["phase"] == "playing"), "Hot Potato didn't start after Cyber Hack")
+    check("cyber" not in host.state, "Hot Potato state still carries Cyber Hack data")
+    check(host.state["holder"] in [b.token for b in bots], "Hot Potato has no bomb holder")
+    for b in bots:
+        b.client.disconnect()
 
 
 # ---------------------------------------------------------------------------
@@ -624,7 +1062,11 @@ if __name__ == "__main__":
     test_throw_rules()
     test_shuffle_haunt()
     test_awards_unit()
-    game_code = test_full_game()
+    test_cyber_content()
+    test_cyber_generators()
+    test_cyber_rules()
+    game_code, server_url = test_full_game()
+    test_cyber_game(server_url)
     test_codes_and_cleanup(game_code)
     print()
     if failures:

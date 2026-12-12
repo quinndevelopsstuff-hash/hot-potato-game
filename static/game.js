@@ -463,9 +463,13 @@ function playerName(token) {
 
 function render() {
   const inRoom = !!state;
+  // Cyber Hack has its own screen and code (static/cyber.js).
+  const cyber = inRoom && (state.phase === "hacking" || state.phase === "results");
   show($("landing"), !inRoom);
   show($("lobby"), inRoom && state.phase === "lobby");
-  show($("game"), inRoom && state.phase !== "lobby");
+  show($("game"), inRoom && state.phase !== "lobby" && !cyber);
+  show($("cyber"), cyber);
+  document.body.classList.toggle("cyber", cyber);
 
   const holding = inRoom && state.phase === "playing" && state.holder === TOKEN;
   document.body.classList.toggle("holding", holding);
@@ -491,12 +495,32 @@ function render() {
     $("boom-text").textContent = line;
   }
 
-  if (!inRoom) { shownPuzzleSig = null; return; }
+  if (!inRoom) { shownPuzzleSig = null; if (window.cyberReset) cyberReset(); return; }
   if (state.phase === "lobby") return renderLobby();
+  if (cyber) return renderCyber();
+  if (window.cyberReset) cyberReset();
   renderGame(holding);
 }
 
+// The host picks the game mode; everyone else just sees which one is chosen.
+const MODE_INFO = {
+  hotpotato: { icon: "💣", name: "Hot Potato" },
+  cyberhack: { icon: "💻", name: "Cyber Hack" },
+};
+
+function renderModePicker(box) {
+  const isHost = state.host === TOKEN;
+  box.replaceChildren();
+  for (const [mode, info] of Object.entries(MODE_INFO)) {
+    const b = el("button", "mode-btn" + (state.mode === mode ? " chosen" : ""), `${info.icon} ${info.name}`);
+    b.disabled = !isHost;
+    b.onclick = () => socket.emit("set_mode", { mode });
+    box.append(b);
+  }
+}
+
 function renderLobby() {
+  renderModePicker($("lobby-modes"));
   $("lobby-code").textContent = state.code;
   const list = $("lobby-players");
   list.replaceChildren();
@@ -602,6 +626,8 @@ let awardsShownFor = null;   // so a re-render doesn't restart the animation
 let awardTimers = [];
 
 function renderGameOver() {
+  renderModePicker($("over-modes"));   // keep the highlighted mode up to date
+  $("again-btn").textContent = `Play again: ${MODE_INFO[state.mode].icon} ${MODE_INFO[state.mode].name}`;
   const name = state.winner === TOKEN ? "YOU" : playerName(state.winner);
   $("over-text").textContent = state.winner ? `${name} win${state.winner === TOKEN ? "" : "s"}!` : "Nobody wins!";
 
@@ -630,9 +656,11 @@ function renderGameOver() {
       playTick(true);
     }, 600 + i * 1500));
   });
-  // Play Again shows up after the last card.
+  // Play Again (and the mode picker for the host) show up after the last card.
+  show($("over-modes"), false);
   awardTimers.push(setTimeout(() => {
     show($("again-btn"), isHost);
+    show($("over-modes"), isHost);
     show($("over-wait"), !isHost);
   }, 600 + awards.length * 1500));
 }
@@ -643,9 +671,14 @@ function renderGameOver() {
 function drawPuzzle(pz, frozen) {
   $("instruction").textContent = pz.instruction;
   show($("ice"), frozen);
+  buildPuzzle(pz, $("puzzle-display"), $("options"), frozen, (choice) => {
+    socket.emit("answer", { puzzle_id: pz.id, choice });
+  });
+}
 
-  // The top part (big word / arrow), if this type has one.
-  const display = $("puzzle-display");
+// Draw a puzzle's top part (big word / arrow) and its answer buttons.
+// Shared by both modes: Cyber Hack calls it with its own elements.
+function buildPuzzle(pz, display, opts, disabled, onPick) {
   display.replaceChildren();
   if (pz.type === "color") {
     const w = el("div", "color-word", pz.display.word);
@@ -656,25 +689,26 @@ function drawPuzzle(pz, frozen) {
     // A fat arrow pointing right, rotated with CSS to the real direction.
     box.innerHTML =
       `<svg viewBox="0 0 100 100" class="dir-${pz.display.dir}">` +
-      `<polygon points="5,35 55,35 55,12 95,50 55,88 55,65 5,65" fill="#ff7a1a"/></svg>`;
+      `<polygon points="5,35 55,35 55,12 95,50 55,88 55,65 5,65" fill="currentColor"/></svg>`;
     box.append(el("div", "arrow-word", pz.display.word));
     display.append(box);
   }
 
   // The answer buttons. Positions were already shuffled by the server.
-  const opts = $("options");
   opts.className = pz.layout;
   opts.replaceChildren();
   for (const o of pz.options) {
     const b = el("button", "opt", o.label);
     if (pz.type === "arrow") b.classList.add("arrow-opt");
     if (pz.type === "emoji") b.classList.add("emoji-opt");
+    if (pz.type === "chars") b.classList.add("chars-opt", pz.display.font === "sans" ? "sans" : "mono");
+    if (pz.type === "link" || pz.type === "file" || pz.type === "password") b.classList.add("code-opt");
     if (o.color) { b.classList.add("color-opt"); b.style.background = o.color; }
     if (o.scale) b.classList.add("s" + o.scale);
-    b.disabled = frozen;
+    b.disabled = disabled;
     b.onclick = () => {
       opts.querySelectorAll("button").forEach((x) => (x.disabled = true));
-      socket.emit("answer", { puzzle_id: pz.id, choice: o.id });
+      onPick(o.id);
     };
     opts.append(b);
   }

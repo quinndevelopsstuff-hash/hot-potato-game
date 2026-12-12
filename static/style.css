@@ -165,7 +165,7 @@ body.holding.hurry { animation-duration: 0.35s; }
   align-items: center;
   justify-content: center;
 }
-.arrow-box svg { width: 42vw; height: 42vw; }
+.arrow-box svg { width: 42vw; height: 42vw; color: #ff7a1a; }
 .arrow-box .arrow-word {
   position: absolute;
   font-size: 9vw;
@@ -179,10 +179,10 @@ body.holding.hurry { animation-duration: 0.35s; }
 .dir-up    { transform: rotate(270deg); }
 
 /* option buttons */
-#options { display: grid; gap: 10px; }
-#options.grid2 { grid-template-columns: 1fr 1fr; }
-#options.stack { grid-template-columns: 1fr; }
-#options.grid4 { grid-template-columns: repeat(4, 1fr); gap: 6px; }
+#options, #cy-options { display: grid; gap: 10px; }
+#options.grid2, #cy-options.grid2 { grid-template-columns: 1fr 1fr; }
+#options.stack, #cy-options.stack { grid-template-columns: 1fr; }
+#options.grid4, #cy-options.grid4 { grid-template-columns: repeat(4, 1fr); gap: 6px; }
 
 .opt {
   min-height: 76px;
@@ -457,3 +457,227 @@ body.shake #game { animation: shake 0.12s linear infinite; }
   to   { transform: scale(1); opacity: 1; }
 }
 #over-view .trophy { font-size: 26vw; }
+
+/* --- game mode picker (lobby + game over) --- */
+.mode-picker { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; }
+.mode-btn { min-height: 64px; font-size: 20px; font-weight: 800; border: 3px solid transparent; }
+.mode-btn.chosen { border-color: var(--accent); background: #3a1d07; }
+.mode-btn:disabled { opacity: 1; }                  /* non-hosts still see the choice clearly */
+.mode-btn:disabled:not(.chosen) { opacity: 0.4; }
+
+/* ===================================================================== */
+/* CYBER HACK: green-on-black terminal                                   */
+/* ===================================================================== */
+body.cyber {
+  --term: #39ff6a;
+  --term-dim: #1d8f3c;
+  --term-bg: #020a04;
+  background: var(--term-bg);
+  color: var(--term);
+  font-family: ui-monospace, Menlo, "SF Mono", "Roboto Mono", "DejaVu Sans Mono", Consolas, monospace;
+}
+/* scanlines + a soft vignette over everything (ignores taps) */
+body.cyber::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 90;
+  background:
+    repeating-linear-gradient(to bottom, rgba(0, 0, 0, 0) 0 2px, rgba(0, 0, 0, 0.28) 2px 3px),
+    radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 60%, rgba(0, 0, 0, 0.55) 100%);
+}
+body.cyber button { font-family: inherit; }
+body.cyber .card { background: #03140a; border: 1px solid var(--term-dim); box-shadow: 0 0 18px rgba(57, 255, 106, 0.12); }
+body.cyber .opt { background: #062512; color: var(--term); border: 1px solid var(--term-dim); }
+body.cyber .opt.color-opt { background: #000 !important; border: 2px solid currentColor; text-shadow: none; }
+body.cyber .instruction { font-size: 24px; text-shadow: 0 0 8px rgba(57, 255, 106, 0.5); }
+body.cyber .color-word { background: #000; border: 1px solid var(--term-dim); font-size: 18vw; }
+body.cyber .arrow-box svg { color: var(--term); }
+body.cyber .arrow-box .arrow-word { color: #000; text-shadow: none; }
+body.cyber .toast { border-color: var(--term); font-family: inherit; }
+body.cyber .banner { border-color: var(--term); color: var(--term); font-family: inherit; }
+
+#cyber { gap: 10px; padding-bottom: 20px; }
+
+.cy-timer {
+  text-align: center;
+  font-size: 64px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  text-shadow: 0 0 14px rgba(57, 255, 106, 0.7);
+}
+.cy-timer.final { color: #ff4040; text-shadow: 0 0 14px rgba(255, 64, 64, 0.8); animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: 0.55; } }
+.cy-final {
+  text-align: center;
+  font-size: 18px;
+  font-weight: 800;
+  color: #000;
+  background: #ff4040;
+  padding: 6px;
+  border-radius: 8px;
+}
+
+/* player list / scoreboard */
+.cy-players { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.cy-players li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 17px;
+  padding: 6px 10px;
+  border: 1px solid #0d3a1a;
+  border-radius: 8px;
+  background: #021006;
+}
+.cy-players li.me { border-color: var(--term-dim); }
+.cy-players li.locked { opacity: 0.6; }
+.cy-players .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cy-players .cash { font-weight: 800; }
+.cy-players .offline { opacity: 0.5; }
+.tag-bounty {
+  font-size: 12px;
+  font-weight: 800;
+  color: #000;
+  background: #ffd23f;
+  border-radius: 6px;
+  padding: 2px 5px;
+  animation: glow 1.2s ease-in-out infinite;
+}
+@keyframes glow {
+  0%, 100% { box-shadow: 0 0 4px #ffd23f; }
+  50%      { box-shadow: 0 0 14px #ffd23f; }
+}
+.tag-attack { font-size: 12px; font-weight: 800; color: #000; background: #ff4040; border-radius: 6px; padding: 2px 5px; }
+
+/* my money + floating +$15 / -$84 */
+.cy-money-row { position: relative; text-align: center; }
+.cy-money { font-size: 44px; font-weight: 800; text-shadow: 0 0 10px rgba(57, 255, 106, 0.6); }
+.cy-floats { position: absolute; inset: 0; pointer-events: none; }
+.float {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  font-size: 30px;
+  font-weight: 900;
+  animation: float-up 1.2s ease-out forwards;
+}
+.float.lose { color: #ff4040; animation: fly-off 1.2s ease-in forwards; }
+@keyframes float-up {
+  from { transform: translate(20px, 0); opacity: 1; }
+  to   { transform: translate(20px, -60px); opacity: 0; }
+}
+@keyframes fly-off {
+  from { transform: translate(20px, 0) rotate(0); opacity: 1; }
+  to   { transform: translate(70vw, -120px) rotate(30deg); opacity: 0; }
+}
+
+.cy-status { text-align: center; font-size: 18px; font-weight: 700; color: var(--term-dim); min-height: 22px; }
+.cy-status.attack { color: #ffd23f; }
+.cy-status.defend { color: #ff4040; font-size: 20px; font-weight: 900; }
+
+/* hack race progress */
+.cy-race { display: flex; flex-direction: column; gap: 6px; }
+.cy-race-row { display: grid; grid-template-columns: 90px 1fr 40px; align-items: center; gap: 8px; font-size: 14px; font-weight: 800; }
+.cy-race .bar { height: 14px; border: 1px solid var(--term-dim); border-radius: 4px; overflow: hidden; }
+.cy-race .bar div { height: 100%; width: 0; transition: width 0.25s; }
+#cy-bar-attack { background: #ffd23f; }
+#cy-bar-defend { background: var(--term); }
+
+.cy-card { position: relative; }
+.cy-alarm {
+  position: absolute;
+  inset: 0;
+  border-radius: 22px;
+  background: rgba(255, 0, 0, 0.82);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 44px;
+  font-weight: 900;
+  animation: blink 0.25s steps(2) infinite;
+}
+.cy-why {
+  font-size: 16px;
+  color: #ffb3b3;
+  border-left: 3px solid #ff4040;
+  padding: 6px 10px;
+  background: #1a0505;
+}
+.cy-btn { background: #062512; color: var(--term); border: 2px solid var(--term); }
+.cy-btn:disabled { border-color: #0d3a1a; color: var(--term-dim); }
+
+/* buttons for the cyber puzzle types */
+.opt.code-opt { font-size: 19px; text-align: left; padding: 10px 14px; overflow-wrap: anywhere; }
+.opt.chars-opt { font-size: 9vw; min-height: 0; aspect-ratio: 1; padding: 0; }
+.opt.chars-opt.sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
+.opt.chars-opt.mono { font-family: ui-monospace, Menlo, "SF Mono", "Roboto Mono", "DejaVu Sans Mono", monospace; }
+
+.cy-feed {
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--term-dim);
+  border-top: 1px dashed #0d3a1a;
+  padding-top: 6px;
+  min-height: 90px;
+}
+.cy-feed div:last-child { color: var(--term); }
+
+/* intrusion: red flashing border round the whole screen */
+body.cyber.intrusion::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  pointer-events: none;
+  border: 6px solid #ff2020;
+  animation: blink 0.5s steps(2) infinite;
+}
+body.cyber.final-minute #cyber { background: radial-gradient(ellipse at top, #1a0000 0%, transparent 60%); }
+
+/* overlays: target picker + hack result */
+.cy-overlay { background: rgba(0, 8, 2, 0.96); color: var(--term); justify-content: flex-start; padding-top: 60px; }
+.cy-picker-title { font-size: 26px; font-weight: 800; }
+.cy-targets { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+.cy-targets button {
+  min-height: 72px;
+  font-size: 22px;
+  font-weight: 800;
+  background: #062512;
+  color: var(--term);
+  border: 2px solid var(--term);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 16px;
+}
+.cy-targets button:disabled { border-color: #0d3a1a; color: var(--term-dim); opacity: 1; }
+.cy-targets small { font-size: 14px; }
+#cy-result { justify-content: center; }
+#cy-result.bad { background: rgba(40, 0, 0, 0.96); color: #ff6060; }
+
+/* results */
+.cy-results-title { font-size: 24px; font-weight: 800; }
+.cy-ranking { margin: 0; padding-left: 28px; font-size: 22px; display: flex; flex-direction: column; gap: 6px; }
+.cy-ranking li span { float: right; font-weight: 800; }
+#cy-awards { display: flex; flex-direction: column; gap: 10px; }
+body.cyber .award { background: #03140a; border: 1px solid var(--term-dim); }
+body.cyber .award-title { color: var(--term-dim); }
+body.cyber .award-detail { color: #ffd23f; }
+#cy-results { display: flex; flex-direction: column; gap: 14px; }
+
+/* Cyber Hack packs more onto one screen: shrink the big pieces a little. */
+body.cyber .cy-timer { font-size: 50px; }
+body.cyber .cy-money { font-size: 34px; }
+body.cyber .cy-players li { padding: 4px 10px; font-size: 15px; }
+body.cyber .arrow-box { height: 30vw; }
+body.cyber .arrow-box svg { width: 30vw; height: 30vw; }
+body.cyber .arrow-box .arrow-word { font-size: 7vw; }
+body.cyber .color-word { font-size: 14vw; padding: 6px 0; }
+body.cyber .opt { min-height: 60px; }
+body.cyber .opt.arrow-opt { min-height: 70px; font-size: 40px; }
+body.cyber .opt.code-opt { font-size: 17px; min-height: 52px; }
+body.cyber .card { padding: 12px; gap: 10px; }
