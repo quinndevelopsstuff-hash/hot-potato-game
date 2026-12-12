@@ -1,0 +1,277 @@
+/* Hot Potato: dark, huge, thumb-friendly. Portrait phones only. */
+
+:root {
+  --bg: #0b0b10;
+  --panel: #17171f;
+  --panel2: #22222d;
+  --text: #f4f4f8;
+  --muted: #9a9aab;
+  --accent: #ff7a1a;     /* bomb orange */
+  --danger: #ff2d2d;
+  --good: #22c55e;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  /* no text selection, no grey tap flash, no double-tap zoom */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+
+body { transition: background-color 0.3s; }
+
+.hidden { display: none !important; }
+
+.screen {
+  min-height: 100%;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ---------- buttons & inputs ---------- */
+button {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel2);
+  border: none;
+  border-radius: 18px;
+  cursor: pointer;
+}
+button:active { transform: scale(0.97); filter: brightness(1.25); }
+button:disabled { opacity: 0.5; }
+
+button.big {
+  min-height: 72px;
+  font-size: 26px;
+  font-weight: 700;
+  width: 100%;
+}
+button.primary { background: var(--accent); color: #1a0b00; }
+button.link { background: none; color: var(--muted); font-size: 18px; padding: 12px; }
+
+input {
+  font: inherit;
+  font-size: 26px;
+  padding: 16px;
+  border-radius: 16px;
+  border: 2px solid var(--panel2);
+  background: var(--panel);
+  color: var(--text);
+  width: 100%;
+  text-align: center;
+  -webkit-user-select: text;
+  user-select: text;
+}
+input:focus { outline: none; border-color: var(--accent); }
+.code-input { letter-spacing: 0.4em; text-transform: uppercase; font-size: 34px; font-weight: 800; }
+
+/* ---------- landing & lobby ---------- */
+.logo { text-align: center; font-size: 44px; margin: 8px 0 12px; line-height: 1.15; }
+.field-label, .small-label { color: var(--muted); font-size: 18px; text-align: center; }
+.or { text-align: center; color: var(--muted); font-size: 18px; margin-top: 10px; }
+.hint { text-align: center; color: var(--muted); font-size: 20px; }
+
+.room-code {
+  text-align: center;
+  font-size: 84px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  color: var(--accent);
+}
+
+.player-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.player-list li {
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 16px;
+  font-size: 24px;
+  font-weight: 600;
+}
+.tag { color: var(--muted); font-size: 16px; font-weight: 400; margin-left: 6px; }
+
+/* ---------- scoreboard ---------- */
+#scoreboard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+}
+.chip {
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 6px 10px;
+  font-size: 17px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.chip.dead { opacity: 0.35; text-decoration: line-through; }
+.chip.has-bomb { background: var(--accent); color: #1a0b00; }
+.chip.offline { opacity: 0.6; font-style: italic; }
+
+/* ---------- holding the bomb: whole screen pulses orange/red ---------- */
+body.holding { animation: pulse 0.9s ease-in-out infinite; }
+body.holding.hurry { animation-duration: 0.35s; }
+@keyframes pulse {
+  0%, 100% { background-color: #c2410c; }
+  50%      { background-color: #ff1a1a; }
+}
+
+/* ---------- puzzle card ---------- */
+.card {
+  background: var(--panel);
+  border-radius: 22px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 6px 30px rgba(0, 0, 0, 0.5);
+}
+.instruction {
+  font-size: 28px;
+  font-weight: 800;
+  text-align: center;
+  line-height: 1.15;
+}
+
+#puzzle-display:empty { display: none; }
+
+/* color trap: the big colored word */
+.color-word {
+  text-align: center;
+  font-size: 22vw;
+  font-weight: 900;
+  line-height: 1;
+  padding: 10px 0;
+  background: #000;
+  border-radius: 16px;
+}
+
+/* arrow trap: arrow shape rotated, word stays level on top */
+.arrow-box {
+  position: relative;
+  height: 42vw;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.arrow-box svg { width: 42vw; height: 42vw; }
+.arrow-box .arrow-word {
+  position: absolute;
+  font-size: 9vw;
+  font-weight: 900;
+  color: #fff;
+  text-shadow: 0 0 6px #000, 0 0 12px #000;
+}
+.dir-right { transform: rotate(0deg); }
+.dir-down  { transform: rotate(90deg); }
+.dir-left  { transform: rotate(180deg); }
+.dir-up    { transform: rotate(270deg); }
+
+/* option buttons */
+#options { display: grid; gap: 10px; }
+#options.grid2 { grid-template-columns: 1fr 1fr; }
+#options.stack { grid-template-columns: 1fr; }
+#options.grid4 { grid-template-columns: repeat(4, 1fr); gap: 6px; }
+
+.opt {
+  min-height: 76px;
+  font-size: 26px;
+  font-weight: 700;
+  padding: 8px;
+  overflow-wrap: break-word;   /* only break a word if it truly can't fit */
+}
+.opt.arrow-opt { font-size: 52px; min-height: 96px; }
+.opt.color-opt { color: #fff; text-shadow: 0 1px 3px #000; }
+.opt.emoji-opt { font-size: 12vw; min-height: 0; aspect-ratio: 1; padding: 0; background: #2a2a35; }
+
+/* size trap: drawn sizes that lie */
+.opt.s1 { font-size: 18px; }
+.opt.s2 { font-size: 28px; }
+.opt.s3 { font-size: clamp(28px, 8vw, 44px); }
+.opt.s4 { font-size: clamp(34px, 10.5vw, 64px); }
+
+/* throw targets */
+#targets { display: flex; flex-direction: column; gap: 12px; }
+#targets button { min-height: 90px; font-size: 32px; font-weight: 800; background: var(--accent); color: #1a0b00; }
+
+.locked-x { font-size: 90px; text-align: center; }
+
+/* ---------- watching someone else hold the bomb ---------- */
+#watcher-view, #over-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+}
+.bomb { font-size: 46vw; line-height: 1; animation: tick 0.7s ease-in-out infinite; }
+.bomb.hurry { animation-duration: 0.25s; }
+@keyframes tick {
+  0%, 100% { transform: rotate(-8deg) scale(1); }
+  50%      { transform: rotate(8deg) scale(1.06); }
+}
+.watch-text { font-size: 34px; font-weight: 800; text-align: center; white-space: pre-line; }
+.trophy { font-size: 40vw; line-height: 1; }
+
+/* ---------- overlays ---------- */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  text-align: center;
+  background: radial-gradient(circle, #ff9a1a 0%, #d7261e 45%, #2a0505 100%);
+}
+#rotate { background: var(--bg); z-index: 60; }
+.boom-emoji { font-size: 50vw; animation: boom 0.5s ease-out; }
+.boom-text { font-size: 34px; font-weight: 900; text-shadow: 0 2px 10px #000; }
+@keyframes boom {
+  from { transform: scale(0.2); opacity: 0; }
+  to   { transform: scale(1); opacity: 1; }
+}
+
+.flash {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: #ff0000;
+  opacity: 0;
+  pointer-events: none;
+}
+.flash.go { animation: flash 0.9s ease-out; }
+@keyframes flash {
+  0%, 30% { opacity: 1; }
+  15%, 45% { opacity: 0.2; }
+  100% { opacity: 0; }
+}
+
+.toast {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 80;
+  background: #000;
+  border: 2px solid var(--danger);
+  border-radius: 14px;
+  padding: 14px;
+  font-size: 20px;
+  text-align: center;
+}

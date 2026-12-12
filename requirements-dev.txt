@@ -1,0 +1,4 @@
+# Extra packages only needed to run test_game.py
+-r requirements.txt
+python-socketio[client]>=5.10,<6
+websocket-client>=1.6

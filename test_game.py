@@ -1,0 +1,405 @@
+"""
+Tests for Hot Potato. Run:   python test_game.py
+
+Needs the dev requirements:  pip install -r requirements-dev.txt
+
+What it checks
+  1. Every hand-written list in puzzles.py is big enough and has no obvious
+     mistakes (duplicates, an answer that is also a decoy, ...).
+  2. Every puzzle generator, 200 times each, produces exactly ONE correct
+     answer (re-checked independently from the puzzle's meaning).
+  3. A full game: 3 fake phones connect over real Socket.IO, play until
+     someone wins (with a reconnect in the middle), and we assert the fuse
+     length never shows up in anything the server sent them.
+  4. Room codes avoid confusing letters, and idle rooms get deleted.
+"""
+
+import json
+import math
+import random
+import socket
+import threading
+import time
+
+import socketio as sio_client      # the python-socketio CLIENT
+
+import app as server
+import puzzles
+
+GENERATIONS = 200
+failures = []
+
+
+def check(cond, msg):
+    if not cond:
+        failures.append(msg)
+        print("  FAIL:", msg)
+
+
+# ---------------------------------------------------------------------------
+# 1. Content lists
+# ---------------------------------------------------------------------------
+def test_content_lists():
+    print("[1] checking hand-written lists")
+    check(len(puzzles.REAL_SIZES) >= 25, "need 25+ size items")
+    check(len(puzzles.EMOJI_PAIRS) >= 25, "need 25+ emoji pairs")
+    check(len(puzzles.SPELLING_WORDS) >= 25, "need 25+ spelling words")
+    check(len(puzzles.NOT_RULES) >= 25, "need 25+ not-the-rule entries")
+    check(len(puzzles.ODD_RHYMES) >= 25, "need 25+ odd-rhyme entries")
+
+    # Size names must be unique (dict keys are) and real sizes must all differ.
+    sizes = list(puzzles.REAL_SIZES.values())
+    check(len(set(sizes)) == len(sizes), "two size items have the same real size")
+
+    for a, b in puzzles.EMOJI_PAIRS:
+        check(a != b, f"emoji pair {a}{b} is the same emoji twice")
+        check("️" not in a + b, f"emoji pair {a}{b} uses a variation selector")
+    keys = ["".join(sorted(p)) for p in puzzles.EMOJI_PAIRS]
+    check(len(set(keys)) == len(keys), "duplicate emoji pair")
+
+    for word, wrongs in puzzles.SPELLING_WORDS.items():
+        check(len(wrongs) == 3, f"spelling '{word}' needs exactly 3 wrong spellings")
+        check(len(set(wrongs)) == 3, f"spelling '{word}' has a repeated wrong spelling")
+        check(word not in wrongs, f"spelling '{word}' lists itself as wrong")
+        check(all(w.lower() != word.lower() for w in wrongs), f"spelling '{word}' case-only variant")
+
+    rules = [e["rule"] for e in puzzles.NOT_RULES]
+    check(len(set(rules)) == len(rules), "duplicate not-the-rule rule")
+    for e in puzzles.NOT_RULES:
+        yes, no = set(e["yes"]), set(e["no"])
+        check(len(e["yes"]) >= 3 and len(yes) == len(e["yes"]), f"rule '{e['rule']}' needs 3+ unique yes items")
+        check(len(no) >= 1 and len(no) == len(e["no"]), f"rule '{e['rule']}' needs 1+ unique no items")
+        check(not (yes & no), f"rule '{e['rule']}' has an item in both yes and no: {yes & no}")
+
+    anchors = [e["rhymes"][0] + ":" + ",".join(e["odd"]) for e in puzzles.ODD_RHYMES]
+    check(len(set(anchors)) == len(anchors), "duplicate odd-rhyme entry")
+    for e in puzzles.ODD_RHYMES:
+        r, o = set(e["rhymes"]), set(e["odd"])
+        check(len(e["rhymes"]) >= 3 and len(r) == len(e["rhymes"]), f"rhyme '{e['rhymes'][0]}' needs 3+ unique rhymes")
+        check(len(o) >= 1 and len(o) == len(e["odd"]), f"rhyme '{e['rhymes'][0]}' needs 1+ unique odd words")
+        check(not (r & o), f"rhyme '{e['rhymes'][0]}' has a word in both lists: {r & o}")
+
+
+# ---------------------------------------------------------------------------
+# 2. Every generator: exactly one correct answer
+# ---------------------------------------------------------------------------
+def correct_options(p):
+    """Independently work out which option ids are correct for puzzle p."""
+    opts = p["options"]
+    t = p["type"]
+    if t == "color":
+        word = p["display"]["word"]
+        ink = next(n for n, h in puzzles.COLORS.items() if h == p["display"]["ink"])
+        want = ink if "INK" in p["instruction"] else word
+        return [o["id"] for o in opts if o["label"] == want]
+    if t == "arrow":
+        want = p["display"]["dir"] if "ARROW" in p["instruction"] else p["display"]["word"].lower()
+        return [o["id"] for o in opts if o["id"] == want]
+    if t == "size":
+        real = {o["id"]: puzzles.REAL_SIZES[o["label"]] for o in opts}
+        # neighbors must be at least 4x apart, otherwise "biggest" is debatable
+        vals = sorted(real.values())
+        for a, b in zip(vals, vals[1:]):
+            check(b / a >= 4 - 1e-9, f"size items too close: {a} vs {b}")
+        target = max(vals) if "BIGGEST" in p["instruction"] else min(vals)
+        winners = [i for i, v in real.items() if v == target]
+        # the biggest-drawn word must never be the answer (that's the trap)
+        biggest_drawn = max(opts, key=lambda o: o["scale"])
+        check(biggest_drawn["id"] not in winners, "size: biggest-drawn word is the answer")
+        return winners
+    if t == "emoji":
+        labels = [o["label"] for o in opts]
+        counts = {l: labels.count(l) for l in labels}
+        check(sorted(counts.values()) == [1, 15], f"emoji grid not 15+1: {counts}")
+        return [o["id"] for o in opts if counts[o["label"]] == 1]
+    if t == "spelling":
+        return [o["id"] for o in opts if o["label"] in puzzles.SPELLING_WORDS]
+    if t == "notrule":
+        entry = next(e for e in puzzles.NOT_RULES if p["instruction"].endswith("NOT " + e["rule"]))
+        return [o["id"] for o in opts if o["label"] in entry["no"] and o["label"] not in entry["yes"]]
+    if t == "rhyme":
+        labels = [o["label"] for o in opts]
+        entry = next(e for e in puzzles.ODD_RHYMES
+                     if sum(l in e["rhymes"] for l in labels) == 3 and any(l in e["odd"] for l in labels)
+                     and e["rhymes"][0] in labels)
+        return [o["id"] for o in opts if o["label"] not in entry["rhymes"]]
+    raise AssertionError("unknown type " + t)
+
+
+def test_generators():
+    print(f"[2] {GENERATIONS} generations of each puzzle type")
+    rng = random.Random(1234)
+    for name, gen in puzzles.GENERATORS.items():
+        for i in range(GENERATIONS):
+            p = gen(rng)
+            ids = [o["id"] for o in p["options"]]
+            expected = 16 if name == "emoji" else 4
+            check(len(ids) == expected, f"{name}: {len(ids)} options")
+            check(len(set(ids)) == len(ids), f"{name}: duplicate option ids")
+            labels = [o["label"] for o in p["options"]]
+            if name != "emoji":
+                check(len(set(labels)) == len(labels), f"{name}: duplicate button labels {labels}")
+            check(ids.count(p["answer"]) == 1, f"{name}: answer not exactly once in options")
+            right = correct_options(p)
+            check(right == [p["answer"]], f"{name}: expected exactly one correct ({p['answer']}), got {right} in {p}")
+            # the public view must not leak the answer
+            pub = puzzles.public_view(p, "x")
+            check("answer" not in pub and "key" not in pub, f"{name}: public view leaks answer/key")
+
+    # Ramp: rounds 1-2 only use the easy types.
+    used = set()
+    for _ in range(60):
+        p = puzzles.make_puzzle(1, used, rng=rng)
+        check(p["type"] in ("color", "arrow", "emoji"), f"round 1 got type {p['type']}")
+    # No repeats within a game (until the pool is truly exhausted).
+    used = set()
+    seen = []
+    for _ in range(100):
+        seen.append(puzzles.make_puzzle(5, used, rng=rng)["key"])
+    check(len(set(seen)) == len(seen), "a puzzle repeated within one game")
+
+
+# ---------------------------------------------------------------------------
+# 3. Full game over real Socket.IO
+# ---------------------------------------------------------------------------
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Bot:
+    """A fake phone. Records every message it receives."""
+
+    def __init__(self, name, url):
+        self.name = name
+        self.url = url
+        self.token = f"bot-{name}-{random.randrange(10**8):08d}"
+        self.received = []           # (event, data) of EVERYTHING the server sent
+        self.state = None
+        self.acted_on = None         # avoid double-acting on the same state
+        self.client = None
+        self.connect()
+
+    def connect(self):
+        self.client = sio_client.Client(reconnection=False)
+
+        @self.client.on("*")
+        def catch_all(event, data=None):
+            self.received.append((event, data))
+            if event == "state":
+                self.state = data
+
+        self.client.connect(self.url, transports=["websocket"])
+
+    def emit(self, event, data=None):
+        self.client.emit(event, data or {})
+
+    def wait_for(self, cond, timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+
+def peek_answer(code):
+    """The test cheats by reading the answer straight from the server."""
+    with server.lock:
+        room = server.rooms[code]
+        return room.puzzle["answer"] if room.puzzle else None, room.puzzle_id
+
+
+def play_turn(bot, code):
+    s = bot.state
+    if not s or s["phase"] != "playing" or s["holder"] != bot.token:
+        return
+    marker = (s["puzzle"] or {}).get("id"), s["puzzle_state"], s["holder"]
+    if marker == bot.acted_on:
+        return
+    if s["puzzle_state"] == "solving" and s["puzzle"]:
+        bot.acted_on = marker
+        answer, pid = peek_answer(code)
+        if pid != s["puzzle"]["id"]:
+            return
+        wrong = [o["id"] for o in s["puzzle"]["options"] if o["id"] != answer]
+        choice = random.choice(wrong) if random.random() < 0.3 else answer
+        bot.emit("answer", {"puzzle_id": pid, "choice": choice})
+    elif s["puzzle_state"] == "armed":
+        bot.acted_on = marker
+        targets = [p["token"] for p in s["players"]
+                   if p["token"] != bot.token and p["lives"] > 0 and p["connected"]]
+        if targets:
+            bot.emit("throw", {"target": random.choice(targets)})
+
+
+def walk(obj, path=""):
+    """Yield (path, key, value) for every value inside nested dicts/lists."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield path, k, v
+            yield from walk(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            yield path, i, v
+            yield from walk(v, f"{path}[{i}]")
+
+
+def test_full_game():
+    print("[3] full 3-player game over Socket.IO")
+    # The real settings must be what the spec says...
+    check((server.FUSE_MIN, server.FUSE_MAX) == (15.0, 35.0), "fuse range must be 15-35 s")
+    check(server.HURRY_AT == 5.0 and server.WRONG_LOCKOUT == 1.5 and server.EXPLOSION_PAUSE == 3.0,
+          "timing constants changed")
+    check(server.STARTING_LIVES == 3, "players must start with 3 lives")
+    # ...but shrink them so the test finishes in seconds.
+    server.FUSE_MIN, server.FUSE_MAX = 2.0, 3.5
+    server.HURRY_AT = 1.0
+    server.WRONG_LOCKOUT = 0.2
+    server.EXPLOSION_PAUSE = 0.3
+
+    port = free_port()
+    threading.Thread(
+        target=lambda: server.socketio.run(server.app, host="127.0.0.1", port=port,
+                                           allow_unsafe_werkzeug=True, log_output=False),
+        daemon=True,
+    ).start()
+    server.start_ticker()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(50):                       # wait for the server to come up
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+
+    alice, bob, cara = Bot("alice", url), Bot("bob", url), Bot("cara", url)
+
+    # Bad join gives an error.
+    alice.emit("join_room", {"token": alice.token, "name": "x", "code": "ZZZZ"})
+    check(alice.wait_for(lambda: any(e == "error_msg" for e, _ in alice.received)), "bad code should error")
+
+    alice.emit("create_room", {"token": alice.token, "name": "Alice"})
+    check(alice.wait_for(lambda: alice.state is not None), "alice got no state after create")
+    code = alice.state["code"]
+    check(len(code) == 4 and all(c in server.CODE_LETTERS for c in code), f"bad code {code}")
+
+    for bot in (bob, cara):
+        bot.emit("join_room", {"token": bot.token, "name": bot.name.title(), "code": code.lower()})
+    check(alice.wait_for(lambda: alice.state and len(alice.state["players"]) == 3), "3 players should be in lobby")
+
+    # Only the host can start.
+    bob.emit("start_game")
+    time.sleep(0.2)
+    check(alice.state["phase"] == "lobby", "non-host started the game")
+
+    alice.emit("start_game")
+    check(alice.wait_for(lambda: alice.state["phase"] == "playing"), "game did not start")
+
+    # Late joiner is refused.
+    dave = Bot("dave", url)
+    dave.emit("join_room", {"token": dave.token, "name": "Dave", "code": code})
+    check(dave.wait_for(lambda: any(e == "error_msg" for e, _ in dave.received)), "late join should be refused")
+    dave.client.disconnect()
+
+    bots = [alice, bob, cara]
+    reconnected = False
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        if alice.state and alice.state["phase"] == "gameover":
+            break
+        # Mid-game reconnect: cara drops and comes back with the same token.
+        if not reconnected and alice.state and alice.state["round"] >= 2:
+            reconnected = True
+            lives_before = next(p["lives"] for p in alice.state["players"] if p["token"] == cara.token)
+            old = cara.received
+            cara.client.disconnect()
+            check(alice.wait_for(lambda: not next(p for p in alice.state["players"]
+                                                  if p["token"] == cara.token)["connected"]),
+                  "server should mark cara offline")
+            cara.state = None
+            cara.connect()
+            cara.received = old + cara.received   # keep one log of everything cara got
+            cara.emit("resume", {"token": cara.token, "code": code})
+            check(cara.wait_for(lambda: cara.state is not None), "cara could not resume")
+            me = next(p for p in cara.state["players"] if p["token"] == cara.token)
+            check(me["lives"] <= lives_before and me["connected"], "cara lost her seat on reconnect")
+            check(len(cara.state["players"]) == 3, "reconnect created a new seat")
+        for bot in bots:
+            play_turn(bot, code)
+        time.sleep(0.03)
+
+    for bot in bots:
+        check(bot.wait_for(lambda b=bot: b.state and b.state["phase"] == "gameover"), f"{bot.name} never saw game over")
+    final = alice.state
+    living = [p for p in final["players"] if p["lives"] > 0]
+    check(len(living) == 1 and final["winner"] == living[0]["token"], "exactly one winner expected")
+    winner_name = next(p["name"] for p in final["players"] if p["token"] == final["winner"])
+    print(f"    winner: {winner_name} after {final['round']} rounds")
+
+    with server.lock:
+        fuses = list(server.rooms[code].fuse_history)
+    check(len(fuses) == final["round"], "one fuse per round")
+
+    # ---- the important part: did the fuse leak? ----
+    all_events = [(b.name, e, d) for b in bots for e, d in b.received]
+    names = {e for _, e, _ in all_events}
+    for needed in ("state", "explosion", "hurry", "thrown", "wrong", "round_start"):
+        check(needed in names, f"never received a '{needed}' event")
+    print(f"    {len(all_events)} messages received by the 3 bots, {len(fuses)} fuses to hide")
+
+    for who, event, data in all_events:
+        raw = json.dumps(data, ensure_ascii=False)
+        for path, key, value in walk(data):
+            if isinstance(key, str):
+                k = key.lower()
+                check(not any(w in k for w in ("fuse", "time", "remain", "deadline", "end", "until", "left")),
+                      f"suspicious key '{key}' in {event} to {who}")
+            check(not isinstance(value, float), f"float {value} at {path}.{key} in {event} to {who}")
+        for f in fuses:
+            for form in (repr(f), f"{f:.1f}", f"{f:.2f}", f"{f:.3f}"):
+                check(form not in raw, f"fuse {form} appears in {event} to {who}: {raw[:200]}")
+        for path, key, value in walk(data):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                check(value < 15, f"number {value} in {event} to {who} could be a time")
+
+    # Opponents must never be sent the holder's puzzle.
+    for b in bots:
+        for e, d in b.received:
+            if e == "state" and d.get("puzzle"):
+                check(d["holder"] == b.token, f"{b.name} was sent someone else's puzzle")
+                check("answer" not in d["puzzle"], "puzzle answer was sent to a phone")
+
+    for b in bots:
+        b.client.disconnect()
+    return code
+
+
+# ---------------------------------------------------------------------------
+# 4. Room codes + idle cleanup
+# ---------------------------------------------------------------------------
+def test_codes_and_cleanup(code):
+    print("[4] room codes and idle cleanup")
+    for _ in range(500):
+        c = server.new_room_code()
+        check(not set(c) & set("OI01L"), f"confusing letter in code {c}")
+    with server.lock:
+        server.rooms[code].last_activity -= 31 * 60
+    time.sleep(0.5)
+    with server.lock:
+        check(code not in server.rooms, "idle room was not deleted")
+
+
+if __name__ == "__main__":
+    test_content_lists()
+    test_generators()
+    game_code = test_full_game()
+    test_codes_and_cleanup(game_code)
+    print()
+    if failures:
+        print(f"FAILED: {len(failures)} problem(s)")
+        raise SystemExit(1)
+    print("ALL TESTS PASSED")
