@@ -558,6 +558,22 @@ def make_puzzle(round_num, used_keys, last_type=None, rng=random):
     return puzzle
 
 
+def shuffle_options(puzzle, rng=random):
+    """Ghost "Shuffle" haunt: move the buttons around.
+
+    Only the ORDER of puzzle["options"] changes. Each option keeps its id and
+    puzzle["answer"] is an id, so the correct answer can't change.
+    """
+    options = puzzle["options"]
+    if len(options) < 2:
+        return
+    # Compare labels, not ids: in the emoji grid 15 buttons look the same, so
+    # it only LOOKS shuffled if the impostor actually moved.
+    before = [o["label"] for o in options]
+    while [o["label"] for o in options] == before:  # make sure it visibly moves
+        rng.shuffle(options)
+
+
 def public_view(puzzle, puzzle_id):
     """The part of a puzzle that is safe to send to a phone (no answer)."""
     return {

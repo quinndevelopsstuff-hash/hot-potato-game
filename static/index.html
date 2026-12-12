@@ -42,12 +42,15 @@
     <!-- shown to the bomb holder -->
     <div id="holder-view" class="hidden">
       <div id="puzzle-card" class="card">
+        <div id="hot-hands" class="hot-hands hidden"></div>
         <div id="instruction" class="instruction"></div>
         <div id="puzzle-display"></div>
         <div id="options"></div>
+        <!-- Freeze: ice over the puzzle, taps blocked -->
+        <div id="ice" class="ice hidden">🧊<br>FROZEN</div>
       </div>
       <div id="armed-card" class="card hidden">
-        <div class="instruction">✅ Throw it to…</div>
+        <div class="instruction">⚡ FAST - choose</div>
         <div id="targets"></div>
       </div>
       <div id="locked-card" class="card hidden">
@@ -60,17 +63,45 @@
     <div id="watcher-view" class="hidden">
       <div id="watch-bomb" class="bomb">💣</div>
       <div id="watch-text" class="watch-text"></div>
+      <!-- ghosts (no lives left) get haunt buttons -->
+      <div id="ghost-panel" class="hidden">
+        <div class="ghost-title">👻 You're a ghost. Haunt them!</div>
+        <div id="haunts">
+          <button class="haunt" data-kind="shake"><span class="h-icon">📳</span>Shake</button>
+          <button class="haunt" data-kind="shuffle"><span class="h-icon">🔀</span>Shuffle</button>
+          <button class="haunt" data-kind="fakeboom"><span class="h-icon">💥</span>Fake Boom</button>
+        </div>
+      </div>
     </div>
 
     <!-- game over -->
     <div id="over-view" class="hidden">
       <div class="trophy">🏆</div>
       <div id="over-text" class="watch-text"></div>
+      <div id="awards"></div>
       <button id="again-btn" class="big primary hidden">Play again</button>
       <p id="over-wait" class="hint hidden">Waiting for the host…</p>
       <button id="leave2-btn" class="link">Leave room</button>
     </div>
+
+    <!-- your power-ups, pinned to the bottom -->
+    <div id="powerbar" class="hidden"></div>
   </section>
+
+  <!-- short message at the top: haunted, fast, reflected, new power-up... -->
+  <div id="banner" class="banner hidden"></div>
+
+  <!-- slow solve: fate spins through names and lands on one -->
+  <div id="spin" class="overlay spin hidden">
+    <div class="spin-label">🎲 Fate decides…</div>
+    <div id="spin-name" class="spin-name"></div>
+  </div>
+
+  <!-- big "REFLECTED!" for the two players involved -->
+  <div id="reflect" class="overlay reflect hidden"><div class="boom-text">🪞 REFLECTED!</div></div>
+
+  <!-- ghost Fake Boom: a 0.6 s explosion that isn't real -->
+  <div id="fakeboom" class="overlay hidden"><div class="boom-emoji">💥</div></div>
 
   <!-- explosion overlay (everyone, 3 seconds) -->
   <div id="boom" class="overlay hidden">

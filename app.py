@@ -8,17 +8,33 @@ Big picture
 * All game state lives in the `rooms` dict below (no database). Restarting
   the server ends every game.
 * Phones talk to us over Socket.IO. They send small events ("answer",
-  "throw", ...) and we push the whole room state back to each phone after
-  anything changes (see `broadcast_state`). The phone just draws whatever
-  state it gets: the server is the only source of truth.
+  "throw", "haunt", ...) and we push the whole room state back to each phone
+  after anything changes (see `broadcast_state`). The phone just draws
+  whatever state it gets: the server is the only source of truth.
 * A background thread (`ticker`) runs 10 times a second and handles
   everything time-based: the fuse running out, the "hurry" warning,
-  wrong-answer lockouts, the 3-second explosion pause, and deleting idle
-  rooms.
+  wrong-answer lockouts, Freeze wearing off, the 3-second explosion pause,
+  and deleting idle rooms.
 * SECRET: the fuse length is stored in `room.fuse_end` and NEVER sent to a
   phone. Phones only learn "hurry" (less than 5 s left) and "boom".
+
+Extra rules on top of the basic game
+------------------------------------
+* Throws: solve FAST (within FAST_SOLVE_SECONDS) and you pick who gets the
+  bomb, even the person who just threw it to you. Solve slowly and fate
+  picks a random player for you, but never the one who threw it to you
+  (unless only 2 players are left). See `pick_slow_target`.
+* Power-ups: 3 correct answers in a row earns one (max 2 held).
+  Reflect bounces the next bomb thrown at you; Freeze and Hot Hands are
+  "loaded" by the holder and hit whoever catches the next throw.
+* Ghosts: players with no lives left can haunt the holder (shake the
+  screen, shuffle the buttons, fake explosion). Haunts never change what
+  the right answer is.
+* Awards: the server keeps stats during a game and hands out awards at the
+  end (see `compute_awards`).
 """
 
+import math
 import os
 import random
 import secrets
@@ -45,6 +61,18 @@ WRONG_LOCKOUT = 1.5                 # seconds of punishment for a wrong answer
 EXPLOSION_PAUSE = 3.0               # how long everyone stares at the explosion
 ROOM_IDLE_LIMIT = 30 * 60           # delete rooms nobody touched for 30 minutes
 TICK_INTERVAL = 0.1                 # how often the background ticker runs
+
+FAST_SOLVE_SECONDS = 2.5            # solve faster than this = you choose the target
+
+STREAK_FOR_POWERUP = 3              # correct answers in a row to earn a power-up
+MAX_POWERUPS = 2                    # most power-ups one player can hold
+FREEZE_SECONDS = 2.0                # Freeze: catcher can't answer for this long
+HOT_HANDS_SOLVES = 2                # Hot Hands: catcher must solve this many in a row
+POWERUPS = ["reflect", "freeze", "hothands"]
+LOADABLE = ["freeze", "hothands"]   # the ones you tap before throwing (Reflect is automatic)
+
+HAUNT_COOLDOWN = 8.0                # seconds between one ghost's haunts (shared by all 3)
+HAUNTS = ["shake", "shuffle", "fakeboom"]
 
 # Room codes: uppercase letters without the confusing ones (O looks like 0,
 # I looks like 1 or L). We never use digits.
@@ -74,6 +102,9 @@ class Player:
         self.name = name
         self.sid = None             # current Socket.IO connection id (changes on reconnect)
         self.lives = STARTING_LIVES
+        self.streak = 0             # correct answers in a row (across turns)
+        self.powerups = []          # e.g. ["reflect", "freeze"], at most MAX_POWERUPS
+        self.haunt_ready_at = 0.0   # ghosts: when the next haunt is allowed
 
     @property
     def connected(self):
@@ -84,6 +115,18 @@ class Player:
         return self.lives > 0
 
 
+def new_stats():
+    """Per-player numbers for the end-of-game awards."""
+    return {
+        "throws": 0,            # bombs this player threw (fast or slow)
+        "throws_at": {},        # target token -> how many times they threw at them
+        "booms": 0,             # explosions while holding
+        "haunts": 0,            # haunts used as a ghost
+        "best_streak": 0,       # longest run of correct answers
+        "fastest": None,        # fastest correct solve, in seconds
+    }
+
+
 class Room:
     def __init__(self, code, host_token):
         self.code = code
@@ -92,9 +135,12 @@ class Room:
         self.phase = "lobby"        # lobby | playing | exploding | gameover
         self.round = 0
         self.holder = None          # token of whoever has the bomb
+        self.prev_thrower = None    # token of whoever threw it to the holder (None at round start)
         self.winner = None          # token of the winner when phase == gameover
         self.last_victim = None     # token of whoever just exploded
         self.last_activity = time.monotonic()
+        self.stats = {}             # token -> new_stats(), reset each game
+        self.awards = None          # list of award cards once the game is over
 
         # --- secret timing (never sent to phones) ---
         self.fuse_end = 0.0         # time.monotonic() when the bomb goes off
@@ -106,14 +152,25 @@ class Room:
         self.used_keys = set()      # puzzle keys already shown this game
         self.puzzle = None          # full puzzle dict (includes the answer!)
         self.puzzle_id = None       # random id so stale answers are ignored
-        self.puzzle_state = None    # solving | armed (solved, may throw) | locked
+        self.puzzle_state = None    # solving | armed (solved FAST, may choose) | locked
+        self.puzzle_sent_at = 0.0   # when the solve clock started (for fast/slow)
         self.lock_until = 0.0       # end of the wrong-answer lockout
+
+        # --- power-up effects on the current holder ---
+        self.loaded = []            # power-ups the holder loaded onto their next throw
+        self.frozen_until = 0.0     # Freeze: holder can't answer before this
+        self.freeze_pending = False # tell phones when the freeze wears off
+        self.solves_needed = 1      # Hot Hands makes this 2
+        self.solves_left = 1        # how many more correct answers before a throw
 
     def living(self):
         return [p for p in self.players.values() if p.alive]
 
     def touch(self):
         self.last_activity = time.monotonic()
+
+    def stat(self, token):
+        return self.stats.setdefault(token, new_stats())
 
 
 rooms = {}          # code -> Room
@@ -166,7 +223,7 @@ def bind_socket(room, player):
 def state_for(room, player):
     """Everything one phone needs to draw its screen. Personalised per player.
 
-    NOTE: no timing information in here except the `hurry` flag.
+    NOTE: no timing information in here except the `hurry` and `frozen` flags.
     """
     me_holding = room.phase == "playing" and room.holder == player.token
     data = {
@@ -176,18 +233,29 @@ def state_for(room, player):
         "you": player.token,
         "host": room.host,
         "holder": room.holder,
+        "prev_thrower": room.prev_thrower,
         "winner": room.winner,
         "victim": room.last_victim,
         "hurry": room.hurry and room.phase == "playing",
         "players": [
-            {"token": p.token, "name": p.name, "lives": p.lives, "connected": p.connected}
+            {"token": p.token, "name": p.name, "lives": p.lives, "connected": p.connected,
+             "powerups": len(p.powerups)}
             for p in room.players.values()
         ],
+        "powerups": list(player.powerups),      # only your own, by name
+        "streak": player.streak,
         "puzzle": None,
         "puzzle_state": None,
+        "loaded": [],
+        "frozen": False,
+        "solves_left": 0,
+        "awards": room.awards if room.phase == "gameover" else None,
     }
     if me_holding:
         data["puzzle_state"] = room.puzzle_state
+        data["loaded"] = list(room.loaded)
+        data["frozen"] = time.monotonic() < room.frozen_until
+        data["solves_left"] = room.solves_left
         if room.puzzle_state == "solving" and room.puzzle:
             data["puzzle"] = puzzles.public_view(room.puzzle, room.puzzle_id)
     return data
@@ -205,11 +273,96 @@ def emit_to_room(room, event, data=None):
             socketio.emit(event, data or {}, to=p.sid)
 
 
+def emit_to_player(player, event, data=None):
+    if player and player.sid:
+        socketio.emit(event, data or {}, to=player.sid)
+
+
 def give_new_puzzle(room):
     last_type = room.puzzle["type"] if room.puzzle else None
     room.puzzle = puzzles.make_puzzle(room.round, room.used_keys, last_type)
     room.puzzle_id = secrets.token_hex(4)
     room.puzzle_state = "solving"
+    # The solve clock starts when the puzzle is sent, or when a Freeze ends
+    # (it wouldn't be fair to count time you weren't allowed to answer).
+    room.puzzle_sent_at = max(time.monotonic(), room.frozen_until)
+
+
+def random_powerup():
+    """Which power-up a streak earns. (The test swaps this out.)"""
+    return random.choice(POWERUPS)
+
+
+# ---------------------------------------------------------------------------
+# Throw rules
+# ---------------------------------------------------------------------------
+def throw_candidates(room, holder_token):
+    """Everyone the holder could throw to: other living, connected players."""
+    return [p for p in room.players.values()
+            if p.alive and p.connected and p.token != holder_token]
+
+
+def pick_slow_target(room, holder_token):
+    """Slow solve: fate picks the target for you.
+
+    Random living player, but NOT whoever just threw it to you, unless only
+    2 players are alive (then there's only one choice anyway). At round
+    start there's no previous thrower, so nobody is excluded.
+
+    Returns (target Player or None, list of tokens fate picked from).
+    """
+    candidates = throw_candidates(room, holder_token)
+    if len(room.living()) > 2 and room.prev_thrower:
+        no_throw_back = [p for p in candidates if p.token != room.prev_thrower]
+        # If the only other player is offline, throwing back beats getting stuck.
+        candidates = no_throw_back or candidates
+    if not candidates:
+        return None, []
+    return random.choice(candidates), [p.token for p in candidates]
+
+
+def do_throw(room, thrower, target, mode, candidates=None):
+    """Move the bomb from `thrower` to `target`.
+
+    mode: "fast" (holder chose) or "slow" (fate chose).
+    Handles Reflect and the Freeze / Hot Hands the thrower loaded.
+    """
+    loaded, room.loaded = room.loaded, []
+    stats = room.stat(thrower.token)
+    stats["throws"] += 1
+    stats["throws_at"][target.token] = stats["throws_at"].get(target.token, 0) + 1
+
+    # Reflect: the bomb bounces straight back to the thrower (throw-back rule
+    # ignored). We only check the TARGET's mirror, never the thrower's, so a
+    # reflected bomb can't be reflected again: no infinite ping-pong.
+    reflected = "reflect" in target.powerups
+    if reflected:
+        target.powerups.remove("reflect")
+        catcher = thrower
+        room.prev_thrower = target.token          # the reflector "threw" it back
+    else:
+        catcher = target
+        room.prev_thrower = thrower.token
+
+    # Loaded power-ups hit whoever ends up catching it (so a Reflect sends
+    # your own Freeze back at you).
+    room.holder = catcher.token
+    room.frozen_until = time.monotonic() + FREEZE_SECONDS if "freeze" in loaded else 0.0
+    room.freeze_pending = "freeze" in loaded
+    room.solves_needed = HOT_HANDS_SOLVES if "hothands" in loaded else 1
+    room.solves_left = room.solves_needed
+    give_new_puzzle(room)                       # the catcher starts solving right away
+
+    emit_to_room(room, "thrown", {
+        "from": thrower.token,
+        "to": catcher.token,                    # who has it now
+        "aimed": target.token,                  # who it was thrown at
+        "mode": mode,
+        "reflected": reflected,
+        "effects": loaded,
+        "candidates": candidates or [],         # for the "fate is spinning" animation
+    })
+    broadcast_state(room)
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +371,11 @@ def give_new_puzzle(room):
 def start_game(room):
     for p in room.players.values():
         p.lives = STARTING_LIVES
+        p.streak = 0
+        p.powerups = []                         # power-ups don't carry into a new game
+        p.haunt_ready_at = 0.0
+    room.stats = {t: new_stats() for t in room.players}
+    room.awards = None
     room.round = 0
     room.winner = None
     room.last_victim = None
@@ -227,10 +385,19 @@ def start_game(room):
     start_round(room)
 
 
+def reset_holder_effects(room):
+    room.loaded = []
+    room.frozen_until = 0.0
+    room.freeze_pending = False
+    room.solves_needed = room.solves_left = 1
+
+
 def start_round(room):
     room.round += 1
     room.phase = "playing"
     room.last_victim = None
+    room.prev_thrower = None                    # nobody threw it yet this round
+    reset_holder_effects(room)
     # Prefer a connected player as the first holder.
     living = room.living()
     online = [p for p in living if p.connected] or living
@@ -247,11 +414,14 @@ def start_round(room):
 def explode(room):
     victim = room.players[room.holder]
     victim.lives -= 1
+    victim.streak = 0                           # exploding ends your streak
+    room.stat(victim.token)["booms"] += 1
     room.phase = "exploding"
     room.last_victim = victim.token
     room.explode_until = time.monotonic() + EXPLOSION_PAUSE
     room.puzzle = None
     room.puzzle_state = None
+    reset_holder_effects(room)                  # loaded power-ups go up in smoke too
     emit_to_room(room, "explosion", {"victim": victim.token, "name": victim.name, "lives": victim.lives})
     broadcast_state(room)
 
@@ -262,11 +432,77 @@ def after_explosion(room):
         room.phase = "gameover"
         room.winner = living[0].token if living else None
         room.holder = None
+        room.awards = compute_awards(room)
         broadcast_state(room)
     else:
         start_round(room)
 
 
+# ---------------------------------------------------------------------------
+# End-of-game awards
+# ---------------------------------------------------------------------------
+def award(icon, title, winners, detail):
+    return {"icon": icon, "title": title, "winners": winners, "detail": detail}
+
+
+def compute_awards(room):
+    """Turn room.stats into a list of award cards. Ties list every tied name.
+
+    An award nobody earned (e.g. no ghost ever haunted) is skipped.
+    """
+    def name(token):
+        return room.players[token].name if token in room.players else "?"
+
+    def plural(n, word):
+        return f"{n} {word}{'' if n == 1 else 's'}"
+
+    def most(key):
+        """(names of the top players, top value) for a numeric stat, or None if 0."""
+        values = {t: s[key] for t, s in room.stats.items()}
+        top = max(values.values(), default=0)
+        if top <= 0:
+            return None
+        return [name(t) for t, v in values.items() if v == top], top
+
+    cards = []
+
+    # Fastest single correct solve (rounded to 1/100 s so near-ties count as ties).
+    times = {t: round(s["fastest"], 2) for t, s in room.stats.items() if s["fastest"] is not None}
+    if times:
+        best = min(times.values())
+        cards.append(award("⚡", "Fastest Hands",
+                           [name(t) for t, v in times.items() if v == best], f"{best:.2f}s"))
+
+    result = most("throws")
+    if result:
+        cards.append(award("🎯", "Most Throws", result[0], plural(result[1], "throw")))
+
+    # Most throws at ONE specific person.
+    pairs = [(t, target, n) for t, s in room.stats.items() for target, n in s["throws_at"].items()]
+    if pairs:
+        top = max(n for _, _, n in pairs)
+        cards.append(award("🗡️", "Biggest Betrayer",
+                           [f"{name(t)} to {name(target)}" for t, target, n in pairs if n == top],
+                           plural(top, "throw")))
+
+    result = most("booms")
+    if result:
+        cards.append(award("💀", "Unlucky", result[0], plural(result[1], "explosion")))
+
+    result = most("haunts")
+    if result:
+        cards.append(award("👻", "Most Annoying Ghost", result[0], plural(result[1], "haunt")))
+
+    result = most("best_streak")
+    if result:
+        cards.append(award("🧠", "Big Brain", result[0], f"{result[1]} in a row"))
+
+    return cards
+
+
+# ---------------------------------------------------------------------------
+# Background ticker
+# ---------------------------------------------------------------------------
 def ticker():
     """Runs forever in the background, 10x per second."""
     while True:
@@ -296,6 +532,9 @@ def tick_room(room, now):
             emit_to_room(room, "hurry")           # no numbers, just "hurry!"
         if room.puzzle_state == "locked" and now >= room.lock_until:
             give_new_puzzle(room)
+            broadcast_state(room)
+        if room.freeze_pending and now >= room.frozen_until:
+            room.freeze_pending = False           # ice melted: let the phone know
             broadcast_state(room)
     elif room.phase == "exploding" and now >= room.explode_until:
         after_explosion(room)
@@ -432,18 +671,58 @@ def on_answer(data):
             return
         if room.puzzle_state != "solving" or data.get("puzzle_id") != room.puzzle_id:
             return                                  # stale tap from an old puzzle
+        now = time.monotonic()
+        if now < room.frozen_until:
+            return                                  # frozen: taps don't count
         room.touch()
-        if data.get("choice") == room.puzzle["answer"]:
-            room.puzzle_state = "armed"             # now they may throw
-        else:
+        stats = room.stat(player.token)
+
+        if data.get("choice") != room.puzzle["answer"]:
+            # Wrong: lockout, streak gone, Hot Hands count starts over.
+            player.streak = 0
+            room.solves_left = room.solves_needed
             room.puzzle_state = "locked"
-            room.lock_until = time.monotonic() + WRONG_LOCKOUT
+            room.lock_until = now + WRONG_LOCKOUT
             emit("wrong", {})
-        broadcast_state(room)
+            broadcast_state(room)
+            return
+
+        # --- correct! ---
+        solve_time = now - room.puzzle_sent_at
+        if stats["fastest"] is None or solve_time < stats["fastest"]:
+            stats["fastest"] = solve_time
+        player.streak += 1
+        stats["best_streak"] = max(stats["best_streak"], player.streak)
+        if player.streak % STREAK_FOR_POWERUP == 0 and len(player.powerups) < MAX_POWERUPS:
+            kind = random_powerup()
+            player.powerups.append(kind)
+            emit("powerup", {"kind": kind})
+
+        room.solves_left -= 1
+        if room.solves_left > 0:                    # Hot Hands: solve another one first
+            give_new_puzzle(room)
+            broadcast_state(room)
+            return
+
+        if solve_time <= FAST_SOLVE_SECONDS:
+            room.puzzle_state = "armed"             # fast: you choose who gets it
+            emit("fast", {})
+            broadcast_state(room)
+            return
+
+        # Slow: fate decides.
+        target, candidates = pick_slow_target(room, player.token)
+        if target:
+            do_throw(room, player, target, "slow", candidates)
+        else:                                       # nobody to throw to: keep solving
+            give_new_puzzle(room)
+            broadcast_state(room)
 
 
 @socketio.on("throw")
 def on_throw(data):
+    """Fast solvers pick a target: any other living player, even the one who
+    just threw it to them."""
     data = data or {}
     with lock:
         room, player = current_player()
@@ -452,13 +731,63 @@ def on_throw(data):
         if room.puzzle_state != "armed":
             return error("Solve the puzzle first!")
         target = room.players.get(data.get("target"))
-        if not target or target is player or not target.alive or not target.connected:
+        if not target or target not in throw_candidates(room, player.token):
             return error("You can't throw to them.")
         room.touch()
-        room.holder = target.token
-        give_new_puzzle(room)                       # the catcher starts solving right away
-        emit_to_room(room, "thrown", {"from": player.token, "to": target.token})
+        do_throw(room, player, target, "fast")
+
+
+@socketio.on("use_powerup")
+def on_use_powerup(data):
+    """Load Freeze or Hot Hands onto your next throw (only while holding)."""
+    data = data or {}
+    kind = data.get("kind")
+    with lock:
+        room, player = current_player()
+        if not player or room.phase != "playing" or room.holder != player.token:
+            return error("You can only use power-ups while holding the bomb.")
+        if kind not in LOADABLE:
+            return error("That one works by itself.")
+        if kind not in player.powerups:
+            return error("You don't have that power-up.")
+        if kind in room.loaded:
+            return error("Already loaded!")
+        room.touch()
+        player.powerups.remove(kind)
+        room.loaded.append(kind)
         broadcast_state(room)
+
+
+@socketio.on("haunt")
+def on_haunt(data):
+    """A ghost (no lives left) messes with the current holder.
+
+    None of these touch room.puzzle["answer"]: Shuffle only reorders the
+    buttons, the others are purely visual on the holder's phone.
+    """
+    data = data or {}
+    kind = data.get("kind")
+    with lock:
+        room, player = current_player()
+        if not player or room.phase != "playing" or player.alive:
+            return
+        if kind not in HAUNTS:
+            return
+        now = time.monotonic()
+        if now < player.haunt_ready_at:
+            return error("Your ghost powers are recharging…")
+        holder = room.players.get(room.holder)
+        if not holder:
+            return
+        room.touch()
+        player.haunt_ready_at = now + HAUNT_COOLDOWN
+        room.stat(player.token)["haunts"] += 1
+        if kind == "shuffle" and room.puzzle_state == "solving" and room.puzzle:
+            puzzles.shuffle_options(room.puzzle)
+            broadcast_state(room)
+        emit_to_player(holder, "haunted", {"kind": kind, "ghost": player.token, "name": player.name})
+        # Whole seconds, so the phone can draw its cooldown ring.
+        emit("haunt_ok", {"kind": kind, "cooldown": math.ceil(HAUNT_COOLDOWN)})
 
 
 @socketio.on("disconnect")

@@ -214,7 +214,7 @@ checkOrientation();
 // ---------------------------------------------------------------------------
 const socket = io({ transports: ["websocket", "polling"] });
 let state = null;          // last state from the server
-let shownPuzzleId = null;  // so we don't redraw (and reshuffle) the same puzzle
+let shownPuzzleSig = null; // what puzzle is drawn now, so we only redraw on real changes
 
 socket.on("connect", () => {
   // Reconnected? Ask for our old seat back.
@@ -252,18 +252,94 @@ socket.on("hurry", () => {
   render();
 });
 
+// ---------------------------------------------------------------------------
+// Short messages at the top of the screen
+// ---------------------------------------------------------------------------
+let bannerTimer = null;
+function banner(msg, extraClass, ms = 1800) {
+  const b = $("banner");
+  b.textContent = msg;
+  b.className = "banner" + (extraClass ? " " + extraClass : "");
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => show(b, false), ms);
+}
+
+// Show an overlay for `ms` milliseconds.
+function flashOverlay(id, ms) {
+  const o = $(id);
+  show(o, true);
+  clearTimeout(o._timer);
+  o._timer = setTimeout(() => show(o, false), ms);
+}
+
+// ---------------------------------------------------------------------------
+// Throws: whoosh, the "fate" spinner for slow solves, REFLECTED!
+// ---------------------------------------------------------------------------
+socket.on("fast", () => {
+  banner("⚡ FAST - choose", "fast", 1500);
+  if (navigator.vibrate) navigator.vibrate(30);
+});
+
 socket.on("thrown", (d) => {
   playWhoosh();
   if (d.to === TOKEN && navigator.vibrate) navigator.vibrate(60);
+
+  if (d.reflected) {
+    // Both players involved get the big version; everyone else a banner.
+    if (d.from === TOKEN || d.aimed === TOKEN) flashOverlay("reflect", 1100);
+    else banner(`🪞 ${playerName(d.aimed)} REFLECTED it back to ${playerName(d.from)}!`);
+    return;
+  }
+
+  // What the catcher got hit with.
+  if (d.to === TOKEN && d.effects.length) {
+    const names = d.effects.map((e) => (e === "freeze" ? "🧊 Freeze" : "🔥 Hot Hands"));
+    banner(`${playerName(d.from)} hit you with ${names.join(" + ")}!`);
+  }
+
+  if (d.mode === "slow") {
+    if (d.to === TOKEN) banner("🎲 Fate chose YOU!", null, 1500);
+    else spinFate(d.candidates, d.to);   // the catcher is busy solving: no overlay for them
+  }
 });
+
+// Cycle through the names fate picked from, slowing down, landing on the
+// real target. Purely visual: the server already moved the bomb.
+function spinFate(candidates, target) {
+  const nameBox = $("spin-name");
+  const names = candidates.length ? candidates : [target];
+  let i = Math.floor(Math.random() * names.length);
+  let delay = 60;
+  show($("spin"), true);
+  nameBox.classList.remove("landed");
+  const step = () => {
+    i = (i + 1) % names.length;
+    nameBox.textContent = playerName(names[i]);
+    playTick(true);
+    delay *= 1.25;
+    if (delay < 260) {
+      setTimeout(step, delay);
+    } else {
+      nameBox.textContent = playerName(target);
+      nameBox.classList.add("landed");
+      setTimeout(() => show($("spin"), false), 550);
+    }
+  };
+  step();
+}
 
 socket.on("wrong", () => {
   playBuzz();
   if (navigator.vibrate) navigator.vibrate(120);
 });
 
+socket.on("powerup", (d) => {
+  banner(`New power-up: ${POWERUP_INFO[d.kind].icon} ${POWERUP_INFO[d.kind].name}!`, "fast");
+});
+
 socket.on("explosion", () => {
   playExplosion();
+  show($("spin"), false);
   if (navigator.vibrate) {
     navigator.vibrate([400, 100, 600]);          // Android
   } else {
@@ -273,6 +349,79 @@ socket.on("explosion", () => {
     f.classList.add("go");
   }
 });
+
+// ---------------------------------------------------------------------------
+// Ghosts
+// ---------------------------------------------------------------------------
+// The holder gets haunted. None of this can change the right answer: Shuffle
+// just arrives as a new state with the buttons in a new order.
+socket.on("haunted", (d) => {
+  banner(`👻 ${d.name}`, null, 1600);
+  if (d.kind === "shake") {
+    document.body.classList.add("shake");
+    clearTimeout(document.body._shakeTimer);
+    document.body._shakeTimer = setTimeout(() => document.body.classList.remove("shake"), 1500);
+    if (navigator.vibrate) navigator.vibrate([80, 40, 80, 40, 80]);
+  } else if (d.kind === "fakeboom") {
+    flashOverlay("fakeboom", 600);
+  }
+});
+
+// Ghost side: add a cooldown ring to each haunt button.
+const RING_LENGTH = 289;   // circumference of the r=46 circle below
+document.querySelectorAll(".haunt").forEach((btn) => {
+  btn.insertAdjacentHTML("beforeend",
+    '<svg class="ring" viewBox="0 0 100 100"><circle cx="50" cy="50" r="46"/></svg>');
+  btn.onclick = () => socket.emit("haunt", { kind: btn.dataset.kind });
+});
+
+let hauntCooldownTimer = null;
+socket.on("haunt_ok", (d) => {
+  // One shared cooldown: all 3 buttons get the ring, which unwinds to empty.
+  const seconds = d.cooldown || 8;
+  document.querySelectorAll(".haunt").forEach((btn) => {
+    btn.disabled = true;
+    const circle = btn.querySelector("circle");
+    circle.style.transition = "none";
+    circle.style.strokeDashoffset = "0";                 // full ring
+    void circle.getBoundingClientRect();                 // apply before animating
+    circle.style.transition = `stroke-dashoffset ${seconds}s linear`;
+    circle.style.strokeDashoffset = String(RING_LENGTH); // unwind to nothing
+  });
+  clearTimeout(hauntCooldownTimer);
+  hauntCooldownTimer = setTimeout(() => {
+    document.querySelectorAll(".haunt").forEach((btn) => (btn.disabled = false));
+  }, seconds * 1000);
+});
+
+// ---------------------------------------------------------------------------
+// Power-ups (the server owns them; we just show them and send taps)
+// ---------------------------------------------------------------------------
+const POWERUP_INFO = {
+  reflect: { icon: "🪞", name: "Reflect", hint: "auto" },
+  freeze: { icon: "🧊", name: "Freeze", hint: "tap to load" },
+  hothands: { icon: "🔥", name: "Hot Hands", hint: "tap to load" },
+};
+
+function renderPowerbar(holding) {
+  const bar = $("powerbar");
+  const mine = state.powerups || [];
+  const loaded = state.loaded || [];
+  const items = [...mine.map((k) => ({ kind: k, loaded: false })),
+                 ...loaded.map((k) => ({ kind: k, loaded: true }))];
+  show(bar, items.length > 0 && state.phase !== "gameover");
+  bar.replaceChildren();
+  for (const item of items) {
+    const info = POWERUP_INFO[item.kind];
+    const b = el("button", "pu" + (item.loaded ? " loaded" : ""), info.icon);
+    b.append(el("small", null, item.loaded ? "LOADED" : (holding && item.kind !== "reflect" ? info.hint : info.name)));
+    if (!item.loaded && item.kind !== "reflect") {
+      b.disabled = !holding;
+      b.onclick = () => socket.emit("use_powerup", { kind: item.kind });
+    }
+    bar.append(b);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Buttons on landing / lobby / game over
@@ -322,7 +471,7 @@ function render() {
   document.body.classList.toggle("holding", holding);
   document.body.classList.toggle("hurry", inRoom && state.hurry);
 
-  // Ticking sound runs during play; stops otherwise.
+  // Ticking sound runs during play (ghosts hear it too); stops otherwise.
   if (inRoom && state.phase === "playing") {
     if (!tickTimer) tickLoop();
   } else {
@@ -338,11 +487,11 @@ function render() {
     const victim = state.players.find((p) => p.token === state.victim);
     const who = state.victim === TOKEN ? "YOU" : playerName(state.victim);
     let line = `${who} blew up!`;
-    if (victim) line += victim.lives > 0 ? ` ${"❤️".repeat(victim.lives)} left` : " OUT!";
+    if (victim) line += victim.lives > 0 ? ` ${"❤️".repeat(victim.lives)} left` : " OUT! 👻";
     $("boom-text").textContent = line;
   }
 
-  if (!inRoom) { shownPuzzleId = null; return; }
+  if (!inRoom) { shownPuzzleSig = null; return; }
   if (state.phase === "lobby") return renderLobby();
   renderGame(holding);
 }
@@ -370,7 +519,7 @@ function renderScoreboard() {
   board.replaceChildren();
   board.append(el("div", "chip", `Round ${state.round}`));
   for (const p of state.players) {
-    let text = p.name + " " + (p.lives > 0 ? "❤️".repeat(p.lives) : "💀");
+    let text = p.name + " " + (p.lives > 0 ? "❤️".repeat(p.lives) : "👻");
     if (state.phase === "playing" && p.token === state.holder) text = "💣 " + text;
     const chip = el("div", "chip", text);
     if (p.lives <= 0) chip.classList.add("dead");
@@ -382,30 +531,24 @@ function renderScoreboard() {
 
 function renderGame(holding) {
   renderScoreboard();
+  renderPowerbar(holding);
 
   const over = state.phase === "gameover";
   show($("over-view"), over);
   show($("holder-view"), holding);
   show($("watcher-view"), !holding && !over);
 
-  if (over) {
-    const name = state.winner === TOKEN ? "YOU" : playerName(state.winner);
-    $("over-text").textContent = state.winner ? `${name} win${state.winner === TOKEN ? "" : "s"}!` : "Nobody wins!";
-    const isHost = state.host === TOKEN;
-    show($("again-btn"), isHost);
-    show($("over-wait"), !isHost);
-    return;
-  }
+  if (over) return renderGameOver();
+  awardsShownFor = null;
 
   if (!holding) {
-    shownPuzzleId = null;
+    shownPuzzleSig = null;
     const me = state.players.find((p) => p.token === TOKEN);
-    let text;
-    if (state.phase === "exploding") text = "💥";
-    else text = `${playerName(state.holder)} has the bomb!`;
-    if (me && me.lives <= 0) text += "\n(you're out, cheer them on)";
-    $("watch-text").textContent = text;
+    const ghost = !!me && me.lives <= 0;
+    $("watch-text").textContent = state.phase === "exploding" ? "💥" : `${playerName(state.holder)} has the bomb!`;
     $("watch-bomb").classList.toggle("hurry", !!state.hurry);
+    $("watch-bomb").classList.toggle("small", ghost);   // make room for the haunt buttons
+    show($("ghost-panel"), ghost && state.phase === "playing");
     return;
   }
 
@@ -415,14 +558,27 @@ function renderGame(holding) {
   show($("armed-card"), ps === "armed");
   show($("locked-card"), ps === "locked");
 
-  if (ps === "solving" && state.puzzle && state.puzzle.id !== shownPuzzleId) {
-    drawPuzzle(state.puzzle);
+  // Hot Hands: how many more puzzles before you're allowed to throw.
+  const hh = $("hot-hands");
+  show(hh, ps === "solving" && state.solves_left > 1);
+  hh.textContent = `🔥 Hot Hands: solve ${state.solves_left} more to throw`;
+
+  if (ps === "solving" && state.puzzle) {
+    // Redraw only when something visible changed: a new puzzle, a ghost's
+    // Shuffle (new button order), or the ice melting.
+    const sig = state.puzzle.id + "|" + state.puzzle.options.map((o) => o.id).join(",") + "|" + state.frozen;
+    if (sig !== shownPuzzleSig) {
+      shownPuzzleSig = sig;
+      drawPuzzle(state.puzzle, state.frozen);
+    }
+  } else {
+    shownPuzzleSig = null;
   }
   if (ps === "armed") drawTargets();
-  if (ps !== "solving") shownPuzzleId = null;
 }
 
-// Throw targets: every OTHER living, connected player.
+// Fast solve: throw to ANY other living, connected player, even the one who
+// just threw it to you.
 function drawTargets() {
   const box = $("targets");
   box.replaceChildren();
@@ -430,6 +586,7 @@ function drawTargets() {
   if (targets.length === 0) box.append(el("div", "hint", "Nobody to throw to!"));
   for (const p of targets) {
     const b = el("button", null, "💣 " + p.name);
+    if (p.token === state.prev_thrower) b.append(el("span", "tag", "↩ throw back"));
     b.onclick = () => {
       box.querySelectorAll("button").forEach((x) => (x.disabled = true));
       socket.emit("throw", { target: p.token });
@@ -439,11 +596,53 @@ function drawTargets() {
 }
 
 // ---------------------------------------------------------------------------
+// Game over: award cards appear one by one, then the Play Again button.
+// ---------------------------------------------------------------------------
+let awardsShownFor = null;   // so a re-render doesn't restart the animation
+let awardTimers = [];
+
+function renderGameOver() {
+  const name = state.winner === TOKEN ? "YOU" : playerName(state.winner);
+  $("over-text").textContent = state.winner ? `${name} win${state.winner === TOKEN ? "" : "s"}!` : "Nobody wins!";
+
+  const key = state.code + ":" + state.round;
+  if (awardsShownFor === key) return;
+  awardsShownFor = key;
+
+  const isHost = state.host === TOKEN;
+  const box = $("awards");
+  box.replaceChildren();
+  awardTimers.forEach(clearTimeout);
+  show($("again-btn"), false);
+  show($("over-wait"), false);
+
+  const awards = state.awards || [];
+  awards.forEach((a, i) => {
+    awardTimers.push(setTimeout(() => {
+      const card = el("div", "award");
+      card.append(el("div", "award-icon", a.icon));
+      const text = el("div");
+      text.append(el("div", "award-title", a.title));
+      text.append(el("div", "award-who", a.winners.join(", ")));
+      text.append(el("div", "award-detail", a.detail));
+      card.append(text);
+      box.append(card);
+      playTick(true);
+    }, 600 + i * 1500));
+  });
+  // Play Again shows up after the last card.
+  awardTimers.push(setTimeout(() => {
+    show($("again-btn"), isHost);
+    show($("over-wait"), !isHost);
+  }, 600 + awards.length * 1500));
+}
+
+// ---------------------------------------------------------------------------
 // Drawing each puzzle type
 // ---------------------------------------------------------------------------
-function drawPuzzle(pz) {
-  shownPuzzleId = pz.id;
+function drawPuzzle(pz, frozen) {
   $("instruction").textContent = pz.instruction;
+  show($("ice"), frozen);
 
   // The top part (big word / arrow), if this type has one.
   const display = $("puzzle-display");
@@ -472,6 +671,7 @@ function drawPuzzle(pz) {
     if (pz.type === "emoji") b.classList.add("emoji-opt");
     if (o.color) { b.classList.add("color-opt"); b.style.background = o.color; }
     if (o.scale) b.classList.add("s" + o.scale);
+    b.disabled = frozen;
     b.onclick = () => {
       opts.querySelectorAll("button").forEach((x) => (x.disabled = true));
       socket.emit("answer", { puzzle_id: pz.id, choice: o.id });

@@ -275,3 +275,185 @@ body.holding.hurry { animation-duration: 0.35s; }
   font-size: 20px;
   text-align: center;
 }
+
+/* ===================================================================== */
+/* Ghosts, power-ups, fast/slow throws, awards                           */
+/* ===================================================================== */
+
+/* the puzzle card is the anchor for the ice overlay */
+#puzzle-card { position: relative; }
+
+/* Freeze: frosty glass over the puzzle */
+.ice {
+  position: absolute;
+  inset: 0;
+  border-radius: 22px;
+  background: rgba(150, 210, 255, 0.55);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-size: 44px;
+  font-weight: 900;
+  color: #08304f;
+  line-height: 1.1;
+}
+
+/* Hot Hands: "solve 2 to throw" strip */
+.hot-hands {
+  text-align: center;
+  font-size: 20px;
+  font-weight: 800;
+  background: #3a1405;
+  color: #ffb17a;
+  border-radius: 12px;
+  padding: 8px;
+}
+
+/* the thrower you could throw back to (only after a FAST solve) */
+#targets button .tag { color: #4a2400; }
+
+/* --- ghost panel --- */
+#ghost-panel { width: 100%; display: flex; flex-direction: column; gap: 12px; }
+.ghost-title { text-align: center; font-size: 22px; font-weight: 800; color: #c9b8ff; }
+#haunts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.haunt {
+  position: relative;
+  min-height: 110px;
+  font-size: 18px;
+  font-weight: 800;
+  background: #2b2140;
+  color: #e9e0ff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  overflow: hidden;
+}
+.haunt .h-icon { font-size: 40px; line-height: 1; }
+.haunt:disabled { opacity: 0.45; }
+/* cooldown ring: an SVG circle whose outline "unwinds" over the cooldown */
+.haunt svg.ring {
+  position: absolute;
+  inset: 6px;
+  width: calc(100% - 12px);
+  height: calc(100% - 12px);
+  pointer-events: none;
+  transform: rotate(-90deg);
+}
+.haunt svg.ring circle {
+  fill: none;
+  stroke: #b28cff;
+  stroke-width: 6;
+  stroke-linecap: round;
+  stroke-dasharray: 289;          /* = circumference of r=46 */
+  stroke-dashoffset: 289;         /* hidden when ready */
+}
+
+/* "watching" layout gives the ghost panel room */
+#watcher-view .bomb.small { font-size: 28vw; }
+
+/* --- holder got haunted --- */
+body.shake #game { animation: shake 0.12s linear infinite; }
+@keyframes shake {
+  0%   { transform: translate(0, 0) rotate(0); }
+  25%  { transform: translate(-9px, 4px) rotate(-1.5deg); }
+  50%  { transform: translate(8px, -5px) rotate(1.5deg); }
+  75%  { transform: translate(-6px, -3px) rotate(-1deg); }
+  100% { transform: translate(0, 0) rotate(0); }
+}
+
+/* --- banner at the top of the screen --- */
+.banner {
+  position: fixed;
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 75;
+  background: #000;
+  border: 2px solid #b28cff;
+  border-radius: 999px;
+  padding: 10px 18px;
+  font-size: 20px;
+  font-weight: 800;
+  white-space: nowrap;
+  max-width: 94vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  animation: drop 0.25s ease-out;
+}
+.banner.fast { border-color: #facc15; color: #facc15; }
+@keyframes drop {
+  from { transform: translate(-50%, -30px); opacity: 0; }
+  to   { transform: translate(-50%, 0); opacity: 1; }
+}
+
+/* --- slow solve "fate" spinner --- */
+.spin { background: rgba(10, 10, 16, 0.92); }
+.spin-label { font-size: 26px; color: var(--muted); font-weight: 700; }
+.spin-name { font-size: 54px; font-weight: 900; color: var(--accent); min-height: 70px; }
+.spin-name.landed { animation: land 0.4s ease-out; color: #fff; }
+@keyframes land {
+  0% { transform: scale(1.6); }
+  100% { transform: scale(1); }
+}
+
+/* --- REFLECTED! --- */
+.reflect { background: radial-gradient(circle, #d9f3ff 0%, #4aa3df 50%, #0b2236 100%); }
+.reflect .boom-text { font-size: 48px; animation: boom 0.3s ease-out; }
+
+/* --- power-up bar --- */
+#powerbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  padding: 10px 10px max(10px, env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.85) 35%);
+}
+#game { padding-bottom: 110px; }  /* keep content clear of the bar */
+.pu {
+  min-width: 82px;
+  min-height: 72px;
+  font-size: 34px;
+  line-height: 1;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  background: #23233a;
+  border: 2px solid #3d3d5c;
+}
+.pu small { font-size: 13px; font-weight: 700; color: var(--muted); }
+.pu.loaded { border-color: #facc15; background: #3b3305; }
+.pu.loaded small { color: #facc15; }
+
+/* --- awards on the game-over screen --- */
+#awards { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+.award {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: var(--panel);
+  border-radius: 16px;
+  padding: 12px 14px;
+  animation: pop 0.35s ease-out;
+}
+.award-icon { font-size: 40px; }
+.award-title { font-size: 15px; color: var(--muted); font-weight: 700; text-transform: uppercase; }
+.award-who { font-size: 24px; font-weight: 800; }
+.award-detail { font-size: 16px; color: var(--accent); font-weight: 700; }
+@keyframes pop {
+  from { transform: scale(0.6); opacity: 0; }
+  to   { transform: scale(1); opacity: 1; }
+}
+#over-view .trophy { font-size: 26vw; }

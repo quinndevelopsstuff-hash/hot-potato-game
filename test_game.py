@@ -8,10 +8,15 @@ What it checks
      mistakes (duplicates, an answer that is also a decoy, ...).
   2. Every puzzle generator, 200 times each, produces exactly ONE correct
      answer (re-checked independently from the puzzle's meaning).
-  3. A full game: 3 fake phones connect over real Socket.IO, play until
-     someone wins (with a reconnect in the middle), and we assert the fuse
-     length never shows up in anything the server sent them.
-  4. Room codes avoid confusing letters, and idle rooms get deleted.
+  3. Unit tests: the slow-throw rules (never back to whoever threw it to
+     you, unless only 2 are alive), the ghost Shuffle haunt never changing
+     the answer, and award ties.
+  4. Full games: 3 fake phones connect over real Socket.IO and play until
+     someone wins (with a reconnect in the middle). They keep playing new
+     games until we've seen a ghost haunt, fast AND slow throws, power-ups
+     earned and used (Reflect, Freeze, Hot Hands) and the awards. Then we
+     assert the fuse length never shows up in anything sent to a phone.
+  5. Room codes avoid confusing letters, and idle rooms get deleted.
 """
 
 import json
@@ -160,7 +165,99 @@ def test_generators():
 
 
 # ---------------------------------------------------------------------------
-# 3. Full game over real Socket.IO
+# 3. Unit tests: throw rules, Shuffle haunt, awards
+# ---------------------------------------------------------------------------
+def make_test_room(n_players):
+    """A room with n connected players a, b, c, ... (no sockets needed)."""
+    room = server.Room("TEST", "a")
+    for token in "abcdefgh"[:n_players]:
+        p = server.Player(token, token.upper())
+        p.sid = "fake-sid-" + token          # counts as connected
+        room.players[token] = p
+    return room
+
+
+def slow_targets(room, holder, trials=500):
+    return {server.pick_slow_target(room, holder)[0].token for _ in range(trials)}
+
+
+def test_throw_rules():
+    print("[3] throw rules")
+    # 3 alive, B just threw to A: a slow throw from A must never go back to B.
+    room = make_test_room(3)
+    room.holder, room.prev_thrower = "a", "b"
+    picked = slow_targets(room, "a")
+    check(picked == {"c"}, f"3 alive: slow throw went to {picked}, expected only c")
+
+    # 4 alive: never back to B, but both others are possible.
+    room = make_test_room(4)
+    room.holder, room.prev_thrower = "a", "b"
+    picked = slow_targets(room, "a")
+    check(picked == {"c", "d"}, f"4 alive: slow throw went to {picked}, expected c and d")
+
+    # Only 2 alive: the no-throw-back rule is off, it always goes to the other one.
+    room = make_test_room(3)
+    room.players["c"].lives = 0
+    room.holder, room.prev_thrower = "a", "b"
+    picked = slow_targets(room, "a")
+    check(picked == {"b"}, f"2 alive: slow throw went to {picked}, expected b")
+
+    # Round start: no previous thrower, nobody excluded.
+    room = make_test_room(3)
+    room.holder, room.prev_thrower = "a", None
+    picked = slow_targets(room, "a")
+    check(picked == {"b", "c"}, f"round start: slow throw went to {picked}, expected b and c")
+
+    # Never to yourself, a ghost, or an offline player.
+    room = make_test_room(4)
+    room.players["c"].lives = 0
+    room.players["d"].sid = None
+    room.holder, room.prev_thrower = "a", None
+    picked = slow_targets(room, "a")
+    check(picked == {"b"}, f"slow throw went to {picked}, expected only b")
+
+
+def test_shuffle_haunt():
+    print("[3] Shuffle haunt never changes the answer")
+    rng = random.Random(99)
+    for name, gen in puzzles.GENERATORS.items():
+        for _ in range(GENERATIONS):
+            p = gen(rng)
+            answer = p["answer"]
+            ids_before = sorted(o["id"] for o in p["options"])
+            labels_before = [o["label"] for o in p["options"]]
+            answer_label = next(o["label"] for o in p["options"] if o["id"] == answer)
+            puzzles.shuffle_options(p, rng)
+            check(p["answer"] == answer, f"{name}: shuffle changed the answer id")
+            check(sorted(o["id"] for o in p["options"]) == ids_before, f"{name}: shuffle changed the options")
+            check([o["label"] for o in p["options"]] != labels_before, f"{name}: shuffle didn't move anything")
+            check(next(o["label"] for o in p["options"] if o["id"] == answer) == answer_label,
+                  f"{name}: shuffle changed what the answer button says")
+            check(correct_options(p) == [answer], f"{name}: after shuffle the right answer changed")
+
+
+def test_awards_unit():
+    print("[3] awards: ties and skipped awards")
+    room = make_test_room(3)
+    room.stats = {t: server.new_stats() for t in "abc"}
+    room.stats["a"].update(throws=5, fastest=0.81, best_streak=4, booms=2, throws_at={"b": 3, "c": 2})
+    room.stats["b"].update(throws=5, fastest=0.809, best_streak=1, booms=2, throws_at={"a": 3})
+    room.stats["c"].update(throws=1, fastest=1.5, best_streak=4, booms=1, throws_at={"a": 1})
+    cards = {c["title"]: c for c in server.compute_awards(room)}
+    check("Most Annoying Ghost" not in cards, "ghost award should be skipped when nobody haunted")
+    check(cards["Fastest Hands"]["winners"] == ["A", "B"], "0.81 vs 0.809 should tie at 0.81s")
+    check(cards["Fastest Hands"]["detail"] == "0.81s", "fastest detail should show the time")
+    check(cards["Most Throws"]["winners"] == ["A", "B"], "tied throws should list both")
+    check(cards["Biggest Betrayer"]["winners"] == ["A to B", "B to A"], "betrayer should list both pairs")
+    check(cards["Unlucky"]["winners"] == ["A", "B"], "tied booms should list both")
+    check(cards["Big Brain"]["winners"] == ["A", "C"], "tied streaks should list both")
+    room.stats["c"]["haunts"] = 7
+    cards = {c["title"]: c for c in server.compute_awards(room)}
+    check(cards.get("Most Annoying Ghost", {}).get("winners") == ["C"], "ghost award missing")
+
+
+# ---------------------------------------------------------------------------
+# 4. Full games over real Socket.IO
 # ---------------------------------------------------------------------------
 def free_port():
     s = socket.socket()
@@ -180,6 +277,8 @@ class Bot:
         self.received = []           # (event, data) of EVERYTHING the server sent
         self.state = None
         self.acted_on = None         # avoid double-acting on the same state
+        self.pending = None          # (puzzle_id, choice, correct_answer, send_at)
+        self.next_haunt = 0.0
         self.client = None
         self.connect()
 
@@ -197,6 +296,9 @@ class Bot:
     def emit(self, event, data=None):
         self.client.emit(event, data or {})
 
+    def got(self, event):
+        return [d for e, d in self.received if e == event]
+
     def wait_for(self, cond, timeout=5.0):
         end = time.time() + timeout
         while time.time() < end:
@@ -213,22 +315,59 @@ def peek_answer(code):
         return room.puzzle["answer"] if room.puzzle else None, room.puzzle_id
 
 
+SLOW_DELAY = 0.45      # bots that "think" this long make a SLOW solve
+
+
 def play_turn(bot, code):
     s = bot.state
-    if not s or s["phase"] != "playing" or s["holder"] != bot.token:
+    now = time.time()
+    if not s or s["phase"] != "playing":
+        bot.pending = None
         return
+
+    me = next(p for p in s["players"] if p["token"] == bot.token)
+    if me["lives"] <= 0:                                  # ghost: haunt whenever allowed
+        if now >= bot.next_haunt:
+            bot.next_haunt = now + server.HAUNT_COOLDOWN + 0.1
+            bot.emit("haunt", {"kind": random.choice(server.HAUNTS)})
+        return
+
+    if s["holder"] != bot.token:
+        bot.pending = None
+        return
+
+    # Load any Freeze / Hot Hands right away.
+    for kind in s["powerups"]:
+        if kind in server.LOADABLE and kind not in s["loaded"]:
+            bot.emit("use_powerup", {"kind": kind})
+
+    # A queued answer: send it when its "thinking time" is up.
+    if bot.pending:
+        pid, choice, correct, send_at = bot.pending
+        # Haunts (like Shuffle) must never change the correct answer.
+        answer_now, pid_now = peek_answer(code)
+        if pid_now == pid:
+            check(answer_now == correct, "the correct answer changed while the puzzle was up")
+        if now >= send_at:
+            bot.pending = None
+            bot.emit("answer", {"puzzle_id": pid, "choice": choice})
+        return
+
+    if s["frozen"]:
+        return                                            # wait for the ice to melt
     marker = (s["puzzle"] or {}).get("id"), s["puzzle_state"], s["holder"]
     if marker == bot.acted_on:
         return
     if s["puzzle_state"] == "solving" and s["puzzle"]:
-        bot.acted_on = marker
         answer, pid = peek_answer(code)
         if pid != s["puzzle"]["id"]:
             return
+        bot.acted_on = marker
         wrong = [o["id"] for o in s["puzzle"]["options"] if o["id"] != answer]
-        choice = random.choice(wrong) if random.random() < 0.3 else answer
-        bot.emit("answer", {"puzzle_id": pid, "choice": choice})
-    elif s["puzzle_state"] == "armed":
+        choice = random.choice(wrong) if random.random() < 0.12 else answer
+        delay = SLOW_DELAY if random.random() < 0.4 else 0.0
+        bot.pending = (pid, choice, answer, now + delay)
+    elif s["puzzle_state"] == "armed":                    # fast solve: pick anyone
         bot.acted_on = marker
         targets = [p["token"] for p in s["players"]
                    if p["token"] != bot.token and p["lives"] > 0 and p["connected"]]
@@ -248,18 +387,112 @@ def walk(obj, path=""):
             yield from walk(v, f"{path}[{i}]")
 
 
+# The only places a number may appear in a message to a phone. Anything else
+# numeric could be a sneaky time value.
+NUMERIC_KEYS = {"round", "lives", "powerups", "streak", "solves_left", "cooldown", "scale"}
+SUSPICIOUS_KEY_WORDS = ("fuse", "time", "remain", "deadline", "until", "second", "_at", "end")
+
+
+def coverage(bots):
+    """Which of the new features have shown up so far."""
+    thrown = [d for b in bots for d in b.got("thrown")]
+    return {
+        "ghost haunted the holder": any(b.got("haunted") for b in bots),
+        "ghost cooldown ring": any(b.got("haunt_ok") for b in bots),
+        "fast throw": any(d["mode"] == "fast" for d in thrown),
+        "slow throw": any(d["mode"] == "slow" for d in thrown),
+        "power-up earned": any(b.got("powerup") for b in bots),
+        "Reflect": any(d["reflected"] for d in thrown),
+        "Freeze used": any("freeze" in d["effects"] for d in thrown),
+        "Hot Hands used": any("hothands" in d["effects"] for d in thrown),
+        "awards with ghost": any(
+            d["phase"] == "gameover" and d["awards"]
+            and any(a["title"] == "Most Annoying Ghost" for a in d["awards"])
+            for b in bots for d in b.got("state")),
+    }
+
+
+def play_one_game(bots, code, do_reconnect):
+    alice, cara = bots[0], bots[2]
+    reconnected = not do_reconnect
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        if alice.state and alice.state["phase"] == "gameover":
+            break
+        # Mid-game reconnect: cara drops and comes back with the same token.
+        if not reconnected and alice.state and alice.state["round"] >= 2:
+            reconnected = True
+            lives_before = next(p["lives"] for p in alice.state["players"] if p["token"] == cara.token)
+            old = cara.received
+            cara.client.disconnect()
+            check(alice.wait_for(lambda: not next(p for p in alice.state["players"]
+                                                  if p["token"] == cara.token)["connected"]),
+                  "server should mark cara offline")
+            cara.state = None
+            cara.pending = None
+            cara.acted_on = None
+            cara.connect()
+            cara.received = old + cara.received   # keep one log of everything cara got
+            cara.emit("resume", {"token": cara.token, "code": code})
+            check(cara.wait_for(lambda: cara.state is not None), "cara could not resume")
+            me = next(p for p in cara.state["players"] if p["token"] == cara.token)
+            check(me["lives"] <= lives_before and me["connected"], "cara lost her seat on reconnect")
+            check(len(cara.state["players"]) == 3, "reconnect created a new seat")
+        for bot in bots:
+            play_turn(bot, code)
+        time.sleep(0.02)
+
+    for bot in bots:
+        check(bot.wait_for(lambda b=bot: b.state and b.state["phase"] == "gameover"), f"{bot.name} never saw game over")
+    final = alice.state
+    living = [p for p in final["players"] if p["lives"] > 0]
+    check(len(living) == 1 and final["winner"] == living[0]["token"], "exactly one winner expected")
+
+    # Awards arrive with game over, for everyone.
+    for bot in bots:
+        awards = bot.state.get("awards")
+        check(isinstance(awards, list) and awards, f"{bot.name} got no awards")
+        for a in awards or []:
+            check(a["icon"] and a["title"] and a["winners"] and a["detail"], f"incomplete award card {a}")
+    titles = [a["title"] for a in final["awards"] or []]
+    for needed in ("Fastest Hands", "Most Throws", "Biggest Betrayer", "Unlucky", "Big Brain"):
+        check(needed in titles, f"missing award {needed}")
+    check(next(a for a in final["awards"] if a["title"] == "Fastest Hands")["detail"].endswith("s"),
+          "Fastest Hands should show a time")
+    # Server-side: every explosion counted once; power-ups never over the limit.
+    with server.lock:
+        room = server.rooms[code]
+        check(sum(s["booms"] for s in room.stats.values()) == final["round"], "booms don't add up")
+        for p in room.players.values():
+            check(len(p.powerups) <= server.MAX_POWERUPS, f"{p.name} holds too many power-ups")
+        fuses = list(room.fuse_history)
+    check(len(fuses) == final["round"], "one fuse per round")
+    winner_name = next(p["name"] for p in final["players"] if p["token"] == final["winner"])
+    print(f"    winner: {winner_name} after {final['round']} rounds; awards: {', '.join(titles)}")
+    return fuses
+
+
 def test_full_game():
-    print("[3] full 3-player game over Socket.IO")
+    print("[4] full 3-player games over Socket.IO")
     # The real settings must be what the spec says...
     check((server.FUSE_MIN, server.FUSE_MAX) == (15.0, 35.0), "fuse range must be 15-35 s")
     check(server.HURRY_AT == 5.0 and server.WRONG_LOCKOUT == 1.5 and server.EXPLOSION_PAUSE == 3.0,
           "timing constants changed")
     check(server.STARTING_LIVES == 3, "players must start with 3 lives")
-    # ...but shrink them so the test finishes in seconds.
-    server.FUSE_MIN, server.FUSE_MAX = 2.0, 3.5
+    check(server.FAST_SOLVE_SECONDS == 2.5, "FAST_SOLVE_SECONDS must be 2.5")
+    check(server.HAUNT_COOLDOWN == 8.0 and server.FREEZE_SECONDS == 2.0, "ghost/freeze timing changed")
+    check(server.STREAK_FOR_POWERUP == 3 and server.MAX_POWERUPS == 2, "power-up rules changed")
+    # ...but shrink them so the test finishes quickly.
+    server.FUSE_MIN, server.FUSE_MAX = 4.0, 6.0
     server.HURRY_AT = 1.0
     server.WRONG_LOCKOUT = 0.2
     server.EXPLOSION_PAUSE = 0.3
+    server.FAST_SOLVE_SECONDS = 0.3       # bots answer instantly (fast) or after SLOW_DELAY (slow)
+    server.HAUNT_COOLDOWN = 0.5
+    server.FREEZE_SECONDS = 0.4
+    # Hand out power-ups in a fixed order so each kind shows up early.
+    order = iter(["reflect", "freeze", "hothands"] * 1000)
+    server.random_powerup = lambda: next(order)
 
     port = free_port()
     threading.Thread(
@@ -277,6 +510,7 @@ def test_full_game():
             time.sleep(0.1)
 
     alice, bob, cara = Bot("alice", url), Bot("bob", url), Bot("cara", url)
+    bots = [alice, bob, cara]
 
     # Bad join gives an error.
     alice.emit("join_room", {"token": alice.token, "name": "x", "code": "ZZZZ"})
@@ -305,66 +539,50 @@ def test_full_game():
     check(dave.wait_for(lambda: any(e == "error_msg" for e, _ in dave.received)), "late join should be refused")
     dave.client.disconnect()
 
-    bots = [alice, bob, cara]
-    reconnected = False
-    deadline = time.time() + 180
-    while time.time() < deadline:
-        if alice.state and alice.state["phase"] == "gameover":
+    # A living player can't haunt, and power-ups can't be used when not holding.
+    living_non_holder = next(b for b in bots if b.token != alice.state["holder"])
+    living_non_holder.emit("haunt", {"kind": "shake"})
+    living_non_holder.emit("use_powerup", {"kind": "freeze"})
+    time.sleep(0.2)
+    check(not any(b.got("haunted") for b in bots), "a living player was able to haunt")
+
+    # Play games until every new feature has been seen (each game is random).
+    all_fuses = []
+    for game in range(1, 7):
+        all_fuses += play_one_game(bots, code, do_reconnect=(game == 1))
+        # Power-ups and stats reset for the next game.
+        if all(coverage(bots).values()):
             break
-        # Mid-game reconnect: cara drops and comes back with the same token.
-        if not reconnected and alice.state and alice.state["round"] >= 2:
-            reconnected = True
-            lives_before = next(p["lives"] for p in alice.state["players"] if p["token"] == cara.token)
-            old = cara.received
-            cara.client.disconnect()
-            check(alice.wait_for(lambda: not next(p for p in alice.state["players"]
-                                                  if p["token"] == cara.token)["connected"]),
-                  "server should mark cara offline")
-            cara.state = None
-            cara.connect()
-            cara.received = old + cara.received   # keep one log of everything cara got
-            cara.emit("resume", {"token": cara.token, "code": code})
-            check(cara.wait_for(lambda: cara.state is not None), "cara could not resume")
-            me = next(p for p in cara.state["players"] if p["token"] == cara.token)
-            check(me["lives"] <= lives_before and me["connected"], "cara lost her seat on reconnect")
-            check(len(cara.state["players"]) == 3, "reconnect created a new seat")
-        for bot in bots:
-            play_turn(bot, code)
-        time.sleep(0.03)
+        alice.emit("play_again")
+        check(alice.wait_for(lambda: alice.state["phase"] == "playing"), "play again did not start")
+        check(all(not b.state["powerups"] for b in bots if b.state), "power-ups should clear on a new game")
 
-    for bot in bots:
-        check(bot.wait_for(lambda b=bot: b.state and b.state["phase"] == "gameover"), f"{bot.name} never saw game over")
-    final = alice.state
-    living = [p for p in final["players"] if p["lives"] > 0]
-    check(len(living) == 1 and final["winner"] == living[0]["token"], "exactly one winner expected")
-    winner_name = next(p["name"] for p in final["players"] if p["token"] == final["winner"])
-    print(f"    winner: {winner_name} after {final['round']} rounds")
-
-    with server.lock:
-        fuses = list(server.rooms[code].fuse_history)
-    check(len(fuses) == final["round"], "one fuse per round")
+    print(f"    played {game} game(s)")
+    for feature, seen in coverage(bots).items():
+        check(seen, f"never saw: {feature}")
 
     # ---- the important part: did the fuse leak? ----
     all_events = [(b.name, e, d) for b in bots for e, d in b.received]
     names = {e for _, e, _ in all_events}
-    for needed in ("state", "explosion", "hurry", "thrown", "wrong", "round_start"):
+    for needed in ("state", "explosion", "hurry", "thrown", "wrong", "round_start", "fast"):
         check(needed in names, f"never received a '{needed}' event")
-    print(f"    {len(all_events)} messages received by the 3 bots, {len(fuses)} fuses to hide")
+    print(f"    {len(all_events)} messages received by the 3 bots, {len(all_fuses)} fuses to hide")
 
     for who, event, data in all_events:
         raw = json.dumps(data, ensure_ascii=False)
         for path, key, value in walk(data):
             if isinstance(key, str):
                 k = key.lower()
-                check(not any(w in k for w in ("fuse", "time", "remain", "deadline", "end", "until", "left")),
+                check(not any(w in k for w in SUSPICIOUS_KEY_WORDS),
                       f"suspicious key '{key}' in {event} to {who}")
             check(not isinstance(value, float), f"float {value} at {path}.{key} in {event} to {who}")
-        for f in fuses:
+            if isinstance(value, int) and not isinstance(value, bool):
+                # numbers only under known keys (list items: the key is the parent's name)
+                owner = key if isinstance(key, str) else path.rsplit(".", 1)[-1]
+                check(owner in NUMERIC_KEYS, f"number {value} at {path}.{key} in {event} to {who}")
+        for f in all_fuses:
             for form in (repr(f), f"{f:.1f}", f"{f:.2f}", f"{f:.3f}"):
                 check(form not in raw, f"fuse {form} appears in {event} to {who}: {raw[:200]}")
-        for path, key, value in walk(data):
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                check(value < 15, f"number {value} in {event} to {who} could be a time")
 
     # Opponents must never be sent the holder's puzzle.
     for b in bots:
@@ -372,6 +590,13 @@ def test_full_game():
             if e == "state" and d.get("puzzle"):
                 check(d["holder"] == b.token, f"{b.name} was sent someone else's puzzle")
                 check("answer" not in d["puzzle"], "puzzle answer was sent to a phone")
+            if e == "state" and d["holder"] != b.token:
+                check(d["loaded"] == [] and d["solves_left"] == 0 and not d["frozen"],
+                      f"{b.name} was sent the holder's private power-up state")
+
+    # Haunts only ever reach the holder.
+    for b in bots:
+        check(all(d["ghost"] != b.token for d in b.got("haunted")), "a ghost haunted itself")
 
     for b in bots:
         b.client.disconnect()
@@ -379,10 +604,10 @@ def test_full_game():
 
 
 # ---------------------------------------------------------------------------
-# 4. Room codes + idle cleanup
+# 5. Room codes + idle cleanup
 # ---------------------------------------------------------------------------
 def test_codes_and_cleanup(code):
-    print("[4] room codes and idle cleanup")
+    print("[5] room codes and idle cleanup")
     for _ in range(500):
         c = server.new_room_code()
         check(not set(c) & set("OI01L"), f"confusing letter in code {c}")
@@ -396,6 +621,9 @@ def test_codes_and_cleanup(code):
 if __name__ == "__main__":
     test_content_lists()
     test_generators()
+    test_throw_rules()
+    test_shuffle_haunt()
+    test_awards_unit()
     game_code = test_full_game()
     test_codes_and_cleanup(game_code)
     print()
